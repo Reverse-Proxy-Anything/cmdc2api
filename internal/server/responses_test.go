@@ -1387,8 +1387,8 @@ func TestResponses_UpstreamEnvelope(t *testing.T) {
 	if got := params["model"]; got != "m-responses" {
 		t.Errorf("params.model = %v", got)
 	}
-	// system 为文本 part 数组（CLI 1.96.2 信封）；instructions 在首段，developer item 依序并入
-	if sys := envelopeSystemText(t, params); sys != "be terse\n\ntools are strict" {
+	// system 恒为字符串（传数组会被上游 400）；instructions 在首段，developer item 依序并入
+	if sys, ok := params["system"].(string); !ok || sys != "be terse\n\ntools are strict" {
 		t.Errorf("params.system = %#v", params["system"])
 	}
 	if got := params["max_tokens"]; got != float64(111) {

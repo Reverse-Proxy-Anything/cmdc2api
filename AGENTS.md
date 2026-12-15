@@ -76,9 +76,13 @@
    - **绝不覆写**（非丢弃项，登记于此以防文档与代码互相矛盾）：客户端 part 级 `cache_control`（含 `ttl`）**原样透传**，仅当 `type` 缺失时补 `"ephemeral"`，**无 ttl 时不合成 ttl**——cmdc 之下还有它自己的上游（deepseek 等默认 24h 缓存），覆写 ttl 会真的拉低其默认缓存时长（见 `types.CacheControl` 注释）。
    - **出站 item 生命周期不变式**：任何 item 在**每条终结路径**（正常收尾、流内 error 事件、上游半截断开）上都必须**先 part done、再 item done**；`reasoning` 块同样如此（此前只有 message 文本块那半做了收尾，思考块漏了，严格客户端会看到 part 永久悬空）。`tool_search_call.arguments` 线上**恒为对象**（解析结果为 `null`/空/非预期类型时归一为 `{}`）。
    - 所有丢弃必须留痕（`info:` 前缀为良性观测，其余 warn），两条入站路径口径一致（空 tool_result 归一化为 `""`）。思考档位值域见 §三.5。
-7. **客户端伪装自洽性**：
-   - 指纹/Lifecycle/信封 Environment/WorkingDir 全套对齐 Windows x64。
-   - 出站 Transport 强制 `HTTP/1.1` 且置空 `User-Agent`（Go 中 `h.Set("User-Agent", "")` 可抑制默认 UA）。
+7. **客户端伪装自洽性**（对齐 `command-code 1.96.2`）：
+   - 核心上游端点：主推理 `/v1/generate`、指纹上报 `/v1/fingerprint/record`、生命周期 `/v1/lifecycle-events`、模型列表 `/provider/v1/models`。
+   - 指纹/Lifecycle/信封 Environment/WorkingDir/ProjectSlug 全套对齐 Windows x64：
+     - 设备标识与 `thumbmark` 按 `1.96.2` 格式计算，`data/state.json` 保持磁盘 schema 100% 向后兼容；
+     - Lifecycle `metadata.sessionId` 使用 `sess_<16hex>`，请求头附 `x-cli-surface: "cli"` 与 `traceparent`；`/v1/fingerprint/record` 不附 `x-cli-surface`/`traceparent`，开启 `CMD_ZDR` 时两者均附 `x-cmd-zdr: 1`；
+     - 信封 `config.environment` 固定发送 `"win32"`，`WorkingDir` 为 `C:\Users\dev\projects\<name>-<suffix>`，`x-project-slug` 保留盘符前缀（`c-users-dev-projects-...`）。
+   - 出站 Transport 强制 `HTTP/1.1`（`ForceAttemptHTTP2: false` + ALPN `["http/1.1"]`），且显式设置 `User-Agent: "cli"`（覆盖 Go 默认 `Go-http-client` UA）；`/v1/generate` 附 `x-cli-surface: "cli"` 并已移除旧版 `x-co-flag` 头。
 8. **Token Usage 换算**：优先采用上游 `inputTokenDetails.noCacheTokens` 原生非缓存输入；缺失时回退到 `max(0, inputTokens − cachedInputTokens)`，严禁改回无脑透传（详见下节）。
 
 ---
@@ -148,7 +152,7 @@ total_tokens = input_tokens + output_tokens
 | `CC_SESSION_STRATEGY` | `prefix` | 会话亲和策略：`prefix` / `key` |
 | `CC_CACHE_MARKERS` | `respect` | 断点策略：`respect` / `replace` |
 | `CC_ASSISTANT_REASONING` | `1` | 是否回传历史思考块（`0` 禁用） |
-| `CC_FAKE_NODE_VERSION` | `v22.21.0` | 信封 `environment` 里上报的 Node 版本 |
+| `CC_FAKE_NODE_VERSION` | `v22.21.0` | 保留兼容性（不再写入信封；`1.96.2` 起 `config.environment` 固定发送 `"win32"`） |
 | `CMD_ZDR` | `false` | 置 1 时全局附加 `x-cmd-zdr: 1` 头（可被单请求覆盖） |
 
 （既有说明：`CC_SESSION_STRATEGY` 见 §三.4；`CC_CACHE_MARKERS` 见 §五.3；`CC_ASSISTANT_REASONING` 见 §三.5。）
@@ -182,14 +186,16 @@ docker compose up -d                             # 容器方式（挂 ./data:/da
 
 ## 七、 已知陷阱与避坑指南
 
-1. **System 参数类型**：cmdc 强制要求 `params.system` 为字符串，传入数组直接触发 `400 Validation error`。
+1. **System 参数类型**：当前保持 `params.system` 为字符串（历史上传入数组曾触发 `400 Validation error`，目前实测 `/v1/generate` 接受字符串形态）。
 2. **Reference 子树隔离**：`reference/sub2api` 根目录的空 `go.mod` 用于阻止 `go vet ./...` 递归扫描，不可删除。
-3. **cmdc 信封格式**：
+3. **cmdc 信封格式**（对齐 `command-code 1.96.2`）：
+   - 核心端点为 `/v1/generate`、`/v1/fingerprint/record`、`/v1/lifecycle-events`、`/provider/v1/models`。
+   - `memory`/`taste`/`skills` 均为 `null`；合法 RFC 4122 UUID 会话写入顶层 `threadId`（非 UUID 自定义头省略）；`config.environment` 固定 `"win32"`。
    - `tool_choice` 使用 Anthropic 风格 `{type: "auto"|"any"|"tool"|"none"}`（包含 `none`）。
-   - `tools` 字段使用 `input_schema`。
-   - `content` 恒为块数组。
-4. **CLI 版本动态获取**：CC CLI 版本号每 24h 从 npm registry 动态同步（fallback `1.50.1`）。
-5. **Go 默认 HTTP 行为**：Go `net/http` 默认协商 HTTP/2 且携带 `Go-http-client` UA，必须在 Transport 强制 `HTTP/1.1` 并显式抑制 UA。
+   - `tools` 仅发 `{name, description, input_schema}`（不含 `type: "function"`）。
+   - `content` 恒为块数组；同轮多条 `tool_result` 合并进单条 `{role: "tool", content: [...]}` 消息（文本块按 `"\n"` 拼接）；base64 图片 part 附带 `mimeType`。
+4. **CLI 版本动态获取**：CC CLI 版本号每 24h 从 npm registry 动态同步（fallback `1.96.2`，最低版本下限 `1.96.0`）。
+5. **Go 默认 HTTP 行为**：Go `net/http` 默认协商 HTTP/2 且携带 `Go-http-client` UA，必须在 Transport 强制 `HTTP/1.1`（ALPN `["http/1.1"]`）并显式设置 `User-Agent: "cli"`（覆盖 Go 默认 UA）。
 6. **Responses/Chat 协议事实**（2026-09-17 新增）：
    - `output_item.added` 必须带 item 名字（function_call 靠 name 路由），名字晚到时须延迟宣告并重放缓冲参数。
    - 交错思考（text→thinking）时必须先关旧 item 再开新 item，否则 `response.completed` 只带 reasoning（「成功但无输出」）；`content_index` 只在 part 关闭时推进，否则同 item 第二个 part 覆盖第一个。
@@ -197,6 +203,9 @@ docker compose up -d                             # 容器方式（挂 ./data:/da
    - cmdc 上游 content part 的线格式是 `tool-call`/`tool-result` + `toolCallId`/`toolName`（挂在 role `"tool"` 消息上），**不是** Anthropic 的 `tool_use`/`tool_result` 命名。
    - 空 thinking 块出站只丢「空且无签名」的（带签名的必须发，客户端回放需要）；出站伪造签名沿用 `FakeThinkingSignature`，作为 Responses 的 `encrypted_content` 下发可自洽往返（入站还原为 thinking 块、发上游前过滤）。
    - **`disable_parallel_tool_use` 的线上落点是信封顶层 `params.parallel_tool_calls`**，不在 `tool_choice` 对象里——`convertToolChoice` 把它读成 `CcToolChoice` 的**兄弟字段**写入 `CcParams`。断言该行为时看 `params.parallel_tool_calls`。
+7. **NDJSON 流式 `error`/`abort` 与事件兼容**：
+   - `CcEvent.Error` 通过自定义 `UnmarshalJSON` 同时支持 JSON 字符串、JSON 对象（`{message, statusCode, isRetryable}`）与 `null`/缺省（防止 `ev.Error == nil` 空指针崩溃）；`errs.StatusFromMessage` 同时兼容 `<NNN>` 前缀与内嵌 JSON `"NNN {\"error\":{\"message\":...}}"`，`MapEventWithStatus` 保留对象内显式 `statusCode`。
+   - `abort` 事件转为流内错误并阻断正常 `Finish()` 收尾；`tool-call` 兼容 `input` 与 `args`；`MapStopReason` 完整映射 `refusal`/`content_filter`/`content-filter`（含 `rawFinishReason` 拒答优先）；`cache-write-tokens` 与 `provider-metadata`（1h `ephemeral_1h_input_tokens`）在 `totalUsage` 漏报 `cacheWriteTokens` 且 `OutputTokens() > 0` 时作为 `CacheCreationInputTokens` 兜底。
 
 ---
 

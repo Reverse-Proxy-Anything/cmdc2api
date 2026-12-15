@@ -12,8 +12,16 @@ import (
 	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
+)
+
+const (
+	// 1.96.2 设备标识域前缀与采集器版本。
+	fingerprintDomain    = "command-code:device-fingerprint:v1"
+	fingerprintCollector = 1
 )
 
 // Windows x64 平台的典型 CPU 型号与核心数组合。
@@ -71,9 +79,17 @@ type FingerprintComps struct {
 	CollectorVer  int      `json:"collectorVersion"`
 }
 
-func sha256Hex(b []byte) string {
-	h := sha256.Sum256(b)
-	return hex.EncodeToString(h[:])
+// hashFingerprintField 对去首尾空白后的非空原始字段做带域前缀的小写 SHA-256；空串返回 ""。
+func hashFingerprintField(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	h := sha256.New()
+	h.Write([]byte(fingerprintDomain))
+	h.Write([]byte{0})
+	h.Write([]byte(strings.ToLower(trimmed)))
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func randHex(n int) string {
@@ -84,54 +100,145 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// GenerateFingerprint 随机生成一份自洽的 win32/x64 设备指纹。
-// thumbmark 是所有组件的联合哈希，按特定规范拼接计算以满足上游指纹一致性校验。
-func GenerateFingerprint() Fingerprint {
-	cpu := fingerprintCPUs[mrand.IntN(len(fingerprintCPUs))]
-	memGiB := fingerprintMems[mrand.IntN(len(fingerprintMems))]
-	tz := fingerprintTZs[mrand.IntN(len(fingerprintTZs))]
-	macCount := 2 + mrand.IntN(4) // 2~5 个 MAC
-
-	macHashes := make([]string, macCount)
-	for i := range macHashes {
-		macHashes[i] = sha256Hex([]byte(randHex(32)))
+// randMAC 生成一个非全零的小写单播 MAC 地址（xx:xx:xx:xx:xx:xx）。
+func randMAC() string {
+	b := make([]byte, 6)
+	for {
+		if _, err := crand.Read(b); err != nil {
+			panic(fmt.Sprintf("crypto/rand unavailable: %v", err))
+		}
+		b[0] &^= 0x01 // 清零多播位，确保单播 MAC
+		if b[0]|b[1]|b[2]|b[3]|b[4]|b[5] != 0 {
+			return fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2], b[3], b[4], b[5])
+		}
 	}
-	machineIDHash := sha256Hex([]byte(randHex(32)))
-	osUserHash := sha256Hex([]byte(randHex(16)))
-	hostnameHash := sha256Hex([]byte(randHex(16)))
-	gitEmailHash := sha256Hex([]byte(randHex(16)))
+}
 
-	thumb := machineIDHash
-	for _, m := range macHashes {
-		thumb += "|" + m
+type rawFingerprintSignals struct {
+	MachineID    string
+	MACAddresses []string
+	OSUser       string
+	Hostname     string
+	GitEmail     string
+	Platform     string
+	Arch         string
+	OSRelease    string
+	CPUModel     string
+	CPUCount     int
+	MemGiB       int
+	IsContainer  bool
+	Timezone     string
+}
+
+// computeFingerprint 按 1.96.2 格式计算设备标识与 thumbmark：
+// 对 MAC 列表去重排序后与 machineId（缺失时回退 hostname/cpuModel）按域前缀做 SHA-256。
+func computeFingerprint(sig rawFingerprintSignals) Fingerprint {
+	seen := make(map[string]struct{}, len(sig.MACAddresses))
+	macs := make([]string, 0, len(sig.MACAddresses))
+	for _, raw := range sig.MACAddresses {
+		m := strings.ToLower(raw)
+		if m == "" {
+			continue
+		}
+		if _, dup := seen[m]; dup {
+			continue
+		}
+		seen[m] = struct{}{}
+		macs = append(macs, m)
 	}
-	thumb += "|" + osUserHash + "|" + hostnameHash + "|" + gitEmailHash +
-		"|win32|10.0.22631|" + cpu.Model + "|" + itoa(cpu.Cores) + "|" + itoa(memGiB)
+	sort.Strings(macs)
+
+	mid := strings.TrimSpace(sig.MachineID)
+	var parts []string
+	if mid != "" {
+		parts = append(parts, mid)
+	}
+	if len(macs) > 0 {
+		parts = append(parts, strings.Join(macs, ","))
+	}
+	if mid == "" {
+		if host := strings.TrimSpace(sig.Hostname); host != "" {
+			parts = append(parts, host)
+		}
+		if cpu := strings.TrimSpace(sig.CPUModel); cpu != "" {
+			parts = append(parts, cpu)
+		}
+	}
+	joined := "unknown"
+	if len(parts) > 0 {
+		joined = strings.Join(parts, "|")
+	}
+
+	h := sha256.New()
+	h.Write([]byte(fingerprintDomain))
+	h.Write([]byte("\x00machine\x00"))
+	h.Write([]byte(joined))
+	thumbmark := hex.EncodeToString(h.Sum(nil))
+
+	macHashes := make([]string, 0, len(macs))
+	for _, m := range macs {
+		if mh := hashFingerprintField(m); mh != "" {
+			macHashes = append(macHashes, mh)
+		}
+	}
 
 	return Fingerprint{
-		Thumbmark: sha256Hex([]byte(thumb)),
+		Thumbmark: thumbmark,
 		Components: FingerprintComps{
-			MachineIDHash: machineIDHash,
+			MachineIDHash: hashFingerprintField(sig.MachineID),
 			MACHashes:     macHashes,
-			OSUserHash:    osUserHash,
-			HostnameHash:  hostnameHash,
-			GitEmailHash:  gitEmailHash,
-			Platform:      "win32",
-			Arch:          "x64",
-			OSRelease:     "10.0.22631",
-			CPUModel:      cpu.Model,
-			CPUCount:      cpu.Cores,
-			MemGiB:        memGiB,
-			IsContainer:   false,
-			Timezone:      tz,
+			OSUserHash:    hashFingerprintField(sig.OSUser),
+			HostnameHash:  hashFingerprintField(sig.Hostname),
+			GitEmailHash:  hashFingerprintField(sig.GitEmail),
+			Platform:      sig.Platform,
+			Arch:          sig.Arch,
+			OSRelease:     sig.OSRelease,
+			CPUModel:      sig.CPUModel,
+			CPUCount:      sig.CPUCount,
+			MemGiB:        sig.MemGiB,
+			IsContainer:   sig.IsContainer,
+			Timezone:      sig.Timezone,
 			Runtime:       "cli",
-			CollectorVer:  1,
+			CollectorVer:  fingerprintCollector,
 		},
 	}
 }
 
-func itoa(n int) string {
-	return fmt.Sprintf("%d", n)
+// GenerateFingerprint 随机生成一份自洽的 win32/x64 设备标识（按 1.96.2 格式计算 thumbmark）。
+func GenerateFingerprint() Fingerprint {
+	cpu := fingerprintCPUs[mrand.IntN(len(fingerprintCPUs))]
+	memGiB := fingerprintMems[mrand.IntN(len(fingerprintMems))]
+	tz := fingerprintTZs[mrand.IntN(len(fingerprintTZs))]
+	macCount := 2 + mrand.IntN(4) // 2~5 个唯一 MAC
+
+	macSet := make(map[string]struct{}, macCount)
+	macs := make([]string, 0, macCount)
+	for len(macs) < macCount {
+		m := randMAC()
+		if _, dup := macSet[m]; dup {
+			continue
+		}
+		macSet[m] = struct{}{}
+		macs = append(macs, m)
+	}
+	sort.Strings(macs)
+
+	osUser := "user_" + randHex(4)
+	return computeFingerprint(rawFingerprintSignals{
+		MachineID:    newUUID(), // Windows MachineGuid 为 UUID 形态
+		MACAddresses: macs,
+		OSUser:       osUser,
+		Hostname:     "DESKTOP-" + strings.ToUpper(randHex(4)),
+		GitEmail:     osUser + "@users.noreply.github.com",
+		Platform:     "win32",
+		Arch:         "x64",
+		OSRelease:    "10.0.22631",
+		CPUModel:     cpu.Model,
+		CPUCount:     cpu.Cores,
+		MemGiB:       memGiB,
+		IsContainer:  false,
+		Timezone:     tz,
+	})
 }
 
 // keyState 记录每个上游 key 的指纹与 lifecycle 节流时间。
@@ -156,6 +263,9 @@ func LoadState(path string) *StateStore {
 	}
 	if err := json.Unmarshal(data, s); err != nil {
 		slog.Warn("state file corrupt, starting fresh", "error", err)
+		s.Keys = make(map[string]*keyState)
+	}
+	if s.Keys == nil {
 		s.Keys = make(map[string]*keyState)
 	}
 	return s

@@ -24,29 +24,7 @@ func testOpts() BuildOpts {
 		Now:                time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC),
 		NodeVersion:        "v22.21.0",
 		WorkingDir:         `C:\Users\dev\projects\app-a3f2`,
-		ThreadID:           "11111111-1111-5111-8111-111111111111",
 		AssistantReasoning: true,
-	}
-}
-
-// ccSystemText 从信封 params.system 中提取纯文本：接受空串或 CLI 1.96.2 的文本 part 数组
-// （数组时用 "\n" 拼接各 text part）。
-func ccSystemText(t *testing.T, sys any) string {
-	t.Helper()
-	switch v := sys.(type) {
-	case string:
-		return v
-	case []types.CcSystemPart:
-		var texts []string
-		for _, p := range v {
-			if p.Type == "text" {
-				texts = append(texts, p.Text)
-			}
-		}
-		return strings.Join(texts, "\n")
-	default:
-		t.Fatalf("unexpected params.system type %T", sys)
-		return ""
 	}
 }
 
@@ -60,23 +38,12 @@ func TestBuildCcRequest_SystemArrayToStringAndCacheMarker(t *testing.T) {
 		],
 		"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
 	}`)
-	opts := testOpts()
-	cc, _ := BuildCcRequest(req, opts)
+	cc, _ := BuildCcRequest(req, testOpts())
 
-	sysParts, ok := cc.Params.System.([]types.CcSystemPart)
-	if !ok || len(sysParts) != 1 {
-		t.Fatalf("params.system = %#v, want single-part []types.CcSystemPart", cc.Params.System)
-	}
-	if got, want := ccSystemText(t, cc.Params.System), "You are helpful.\nBe concise."; got != want {
+	if got, want := cc.Params.System, "You are helpful.\nBe concise."; got != want {
 		t.Errorf("system = %q, want %q", got, want)
 	}
-	if sysParts[0].Type != "text" {
-		t.Errorf("system part type = %q, want text", sysParts[0].Type)
-	}
-	if cc := sysParts[0].CacheControl; cc == nil || cc.Type != "ephemeral" {
-		t.Errorf("system part cache_control missing: %+v", sysParts[0])
-	}
-	// system 上的 cache_control 仍需折算到首个 user 消息 text part 合成标记（落点逻辑不变）
+	// system 上的 cache_control 无法落在字符串上 → 应在首个 user 消息 text part 合成标记
 	if len(cc.Params.Messages) != 1 {
 		t.Fatalf("messages = %d, want 1", len(cc.Params.Messages))
 	}
@@ -98,41 +65,16 @@ func TestBuildCcRequest_SystemArrayToStringAndCacheMarker(t *testing.T) {
 		t.Error("memory field must be present (null)")
 	}
 	if v, ok := raw["skills"]; !ok || v != nil {
-		t.Errorf("skills = %#v (present=%v), want null", v, ok)
-	}
-	if got, _ := raw["threadId"].(string); got != opts.ThreadID {
-		t.Errorf("threadId = %q, want %q", got, opts.ThreadID)
+		t.Errorf("skills field must be present and null, got ok=%v v=%#v", ok, v)
 	}
 	params := raw["params"].(map[string]any)
 	if v, ok := params["system"]; !ok {
 		t.Error("params.system must be present")
-	} else if arr, isArr := v.([]any); !isArr || len(arr) != 1 {
-		t.Errorf("params.system must be single-part array, got %T (%v)", v, v)
+	} else if _, isStr := v.(string); !isStr {
+		t.Errorf("params.system must be string, got %T", v)
 	}
-	if cfg := raw["config"].(map[string]any); cfg["environment"] != "win32-x64, Node.js v22.21.0" {
-		t.Errorf("environment = %v", cfg["environment"])
-	}
-
-	// 空 system：params.system 恒存在且为空串
-	empty := parseReq(t, `{"max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}`)
-	ecc, _ := BuildCcRequest(empty, testOpts())
-	if v, ok := ecc.Params.System.(string); !ok || v != "" {
-		t.Errorf("empty system = %#v, want \"\"", ecc.Params.System)
-	}
-	eb, _ := json.Marshal(ecc)
-	var eraw map[string]any
-	_ = json.Unmarshal(eb, &eraw)
-	eparams := eraw["params"].(map[string]any)
-	if v, ok := eparams["system"]; !ok || v != "" {
-		t.Errorf("empty params.system wire = %#v (present=%v), want \"\"", v, ok)
-	}
-
-	// 非 replace 且入站无 system 缓存标记：part 不带 cache_control
-	plain := parseReq(t, `{"max_tokens": 10, "system": "plain sys", "messages": [{"role": "user", "content": "hi"}]}`)
-	pcc, _ := BuildCcRequest(plain, testOpts())
-	pparts, ok := pcc.Params.System.([]types.CcSystemPart)
-	if !ok || len(pparts) != 1 || pparts[0].Text != "plain sys" || pparts[0].CacheControl != nil {
-		t.Errorf("plain system part = %#v, want text-only part without cache_control", pcc.Params.System)
+	if cfg := raw["config"].(map[string]any); cfg["environment"] != "win32" {
+		t.Errorf("environment = %v, want win32", cfg["environment"])
 	}
 }
 
@@ -228,8 +170,8 @@ func TestBuildCcRequest_ImagesAndToolRoundTrip(t *testing.T) {
 	if len(msgs) != 4 {
 		t.Fatalf("messages = %d, want 4 (user/assistant/tool/relocated): %+v", len(msgs), msgs)
 	}
-	// user: text + image
-	if p := msgs[0].Content[1]; p.Type != "image" || p.Image != "data:image/jpeg;base64,QUJD" {
+	// user: text + image (base64 带 mimeType)
+	if p := msgs[0].Content[1]; p.Type != "image" || p.Image != "data:image/jpeg;base64,QUJD" || p.MimeType != "image/jpeg" {
 		t.Errorf("user image part wrong: %+v", p)
 	}
 	// assistant: tool-call，id 恒等透传，input 保持对象
@@ -257,7 +199,7 @@ func TestBuildCcRequest_ImagesAndToolRoundTrip(t *testing.T) {
 	if reloc.Content[0].Type != "text" || reloc.Content[0].Text != "[Tool output media for call toolu_1]" {
 		t.Errorf("relocation marker wrong: %+v", reloc.Content[0])
 	}
-	if reloc.Content[1].Type != "image" || reloc.Content[1].Image != "data:image/png;base64,WFla" {
+	if reloc.Content[1].Type != "image" || reloc.Content[1].Image != "data:image/png;base64,WFla" || reloc.Content[1].MimeType != "image/png" {
 		t.Errorf("relocated image wrong: %+v", reloc.Content[1])
 	}
 	if reloc.Content[2].Type != "text" || reloc.Content[2].Text != "and this" {
@@ -516,8 +458,17 @@ func TestBuildCcRequest_ToolSchemaNormalized(t *testing.T) {
 		if _, ok := schema["properties"].(map[string]any); !ok {
 			t.Errorf("tool %d schema properties missing: %s", i, tool.InputSchema)
 		}
-		if tool.Type != "function" {
-			t.Errorf("tool %d type = %s", i, tool.Type)
+		// 1.96.2 工具声明仅含 name/description/input_schema，不发 type
+		rawTool, err := json.Marshal(tool)
+		if err != nil {
+			t.Fatalf("marshal tool %d: %v", i, err)
+		}
+		var tm map[string]any
+		if err := json.Unmarshal(rawTool, &tm); err != nil {
+			t.Fatalf("unmarshal tool %d: %v", i, err)
+		}
+		if _, hasType := tm["type"]; hasType {
+			t.Errorf("tool %d must omit type field in 1.96.2 wire format: %s", i, rawTool)
 		}
 	}
 	// tools b（无 schema）与 c（type:string）被替换 → 必须留痕
@@ -676,13 +627,6 @@ func TestBuildCcRequest_ReplaceMarkersStripsAndSynthesizesAtTail(t *testing.T) {
 	opts := testOpts()
 	opts.CacheMarkers = "replace"
 	cc, warns := BuildCcRequest(req, opts)
-	sysParts, ok := cc.Params.System.([]types.CcSystemPart)
-	if !ok || len(sysParts) != 1 {
-		t.Fatalf("params.system = %#v, want single-part array", cc.Params.System)
-	}
-	if sysParts[0].Type != "text" || sysParts[0].Text != "sys" || sysParts[0].CacheControl != nil {
-		t.Errorf("replace-mode system part = %+v, want text-only without cache_control", sysParts[0])
-	}
 	msgs := cc.Params.Messages
 	// 客户端标记被剥掉
 	if m := msgs[0].Content[0]; m.CacheControl != nil {
@@ -806,4 +750,116 @@ func TestPrefixCacheKey_PromptCacheKeyTakesPrecedence(t *testing.T) {
 	if len(k1) != 36 {
 		t.Errorf("session key = %q, want UUID shape", k1)
 	}
+}
+
+// 1.96.2 信封升级项：threadId（UUID 校验）、skills:null、config.environment:"win32"、
+// tool_result 批量合并为单条 role:"tool" 消息、tool_result 多文本块 "\n" 拼接、URL 图片不发 mimeType。
+func TestBuildCcRequest_1962WireAlignment(t *testing.T) {
+	t.Run("threadId emitted for valid UUID and omitted for non-UUID", func(t *testing.T) {
+		req := parseReq(t, `{"max_tokens": 100, "messages": [{"role": "user", "content": "hi"}]}`)
+
+		opts := testOpts()
+		opts.SessionID = PrefixCacheKey(req) // 必为合法 RFC 4122 v4 UUID
+		cc, _ := BuildCcRequest(req, opts)
+		if cc.ThreadID != opts.SessionID {
+			t.Fatalf("ThreadID = %q, want %q", cc.ThreadID, opts.SessionID)
+		}
+		b, _ := json.Marshal(cc)
+		var raw map[string]any
+		_ = json.Unmarshal(b, &raw)
+		if raw["threadId"] != opts.SessionID {
+			t.Errorf("serialized threadId = %#v, want %q", raw["threadId"], opts.SessionID)
+		}
+		if v, ok := raw["skills"]; !ok || v != nil {
+			t.Errorf("serialized skills = (%v, %v), want (nil, true)", v, ok)
+		}
+
+		// 非 UUID session（如显式 X-Session-Id: explicit-session-42）必须省略 threadId
+		optsNonUUID := testOpts()
+		optsNonUUID.SessionID = "explicit-session-42"
+		cc2, _ := BuildCcRequest(req, optsNonUUID)
+		if cc2.ThreadID != "" {
+			t.Errorf("non-UUID session must not set ThreadID, got %q", cc2.ThreadID)
+		}
+		b2, _ := json.Marshal(cc2)
+		var raw2 map[string]any
+		_ = json.Unmarshal(b2, &raw2)
+		if _, ok := raw2["threadId"]; ok {
+			t.Errorf("non-UUID session must omit threadId from JSON, got %s", b2)
+		}
+	})
+
+	t.Run("multiple tool_results batched into one tool message with single-newline join and image relocation", func(t *testing.T) {
+		req := parseReq(t, `{
+			"max_tokens": 100,
+			"messages": [
+				{"role": "user", "content": "run both"},
+				{"role": "assistant", "content": [
+					{"type": "tool_use", "id": "call_a", "name": "read_file", "input": {"path": "a.go"}},
+					{"type": "tool_use", "id": "call_b", "name": "screenshot", "input": {}}
+				]},
+				{"role": "user", "content": [
+					{"type": "tool_result", "tool_use_id": "call_a", "content": [
+						{"type": "text", "text": "line1"},
+						{"type": "text", "text": "line2"}
+					]},
+					{"type": "tool_result", "tool_use_id": "call_b", "content": [
+						{"type": "text", "text": "captured"},
+						{"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": "QUFB"}}
+					]},
+					{"type": "text", "text": "summarize"}
+				]}
+			]
+		}`)
+		cc, _ := BuildCcRequest(req, testOpts())
+		msgs := cc.Params.Messages
+		// 期望 4 条：user / assistant / 单条合并后的 tool / 带搬迁图片的 user
+		if len(msgs) != 4 {
+			t.Fatalf("messages = %d, want 4: %+v", len(msgs), msgs)
+		}
+		toolMsg := msgs[2]
+		if toolMsg.Role != "tool" || len(toolMsg.Content) != 2 {
+			t.Fatalf("expected single batched tool message with 2 parts, got: %+v", toolMsg)
+		}
+		if p0 := toolMsg.Content[0]; p0.ToolCallID != "call_a" || p0.ToolName != "read_file" || p0.Output == nil || p0.Output.Value != "line1\nline2" {
+			t.Errorf("tool part 0 wrong (want single-newline join): %+v", p0)
+		}
+		if p1 := toolMsg.Content[1]; p1.ToolCallID != "call_b" || p1.ToolName != "screenshot" || p1.Output == nil || p1.Output.Value != "captured" {
+			t.Errorf("tool part 1 wrong: %+v", p1)
+		}
+		userMsg := msgs[3]
+		if userMsg.Role != "user" || len(userMsg.Content) != 3 {
+			t.Fatalf("expected relocated user message with 3 parts, got: %+v", userMsg)
+		}
+		if userMsg.Content[0].Text != "[Tool output media for call call_b]" {
+			t.Errorf("relocation marker = %+v", userMsg.Content[0])
+		}
+		if userMsg.Content[1].Type != "image" || userMsg.Content[1].Image != "data:image/webp;base64,QUFB" || userMsg.Content[1].MimeType != "image/webp" {
+			t.Errorf("relocated image wrong: %+v", userMsg.Content[1])
+		}
+		if userMsg.Content[2].Text != "summarize" {
+			t.Errorf("trailing user text = %+v", userMsg.Content[2])
+		}
+	})
+
+	t.Run("URL image omits mimeType while base64 sets default image/png when empty", func(t *testing.T) {
+		req := parseReq(t, `{
+			"max_tokens": 100,
+			"messages": [{"role": "user", "content": [
+				{"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
+				{"type": "image", "source": {"type": "base64", "data": "QUFB"}}
+			]}]
+		}`)
+		cc, _ := BuildCcRequest(req, testOpts())
+		parts := cc.Params.Messages[0].Content
+		if len(parts) != 2 {
+			t.Fatalf("parts = %d, want 2", len(parts))
+		}
+		if parts[0].Image != "https://example.com/a.png" || parts[0].MimeType != "" {
+			t.Errorf("URL image should omit mimeType: %+v", parts[0])
+		}
+		if parts[1].Image != "data:image/png;base64,QUFB" || parts[1].MimeType != "image/png" {
+			t.Errorf("base64 default mimeType wrong: %+v", parts[1])
+		}
+	})
 }

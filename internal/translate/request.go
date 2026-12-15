@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 
@@ -19,9 +20,9 @@ const DefaultModel = "deepseek/deepseek-v4-flash"
 // BuildOpts 信封环境参数（由 handler 注入，随会话/时间变化）。
 type BuildOpts struct {
 	Now                time.Time
-	NodeVersion        string // 伪装的 Node.js 版本（如 "v22.21.0"）
+	NodeVersion        string // 保留字段兼容配置与调用方；1.96.2 信封 config.environment 固定发 "win32"
 	WorkingDir         string // win32 风格伪装路径，由会话派生
-	ThreadID           string // 信封顶层 threadId（UUID，由会话派生）
+	SessionID          string // 会话 ID；合法 UUID 时写入信封 threadId
 	AssistantReasoning bool   // 将 assistant thinking 块回传上游（对齐 CC CLI 并避免多轮思考 502）
 	// CacheMarkers 缓存断点策略：
 	// "" / "respect"（默认：透传客户端 part 级标记，缺失时在末尾合成）；
@@ -136,16 +137,16 @@ func BuildCcRequest(req *types.Request, opts BuildOpts) (*types.CcRequest, []str
 	cc := &types.CcRequest{
 		Config: types.CcConfig{
 			WorkingDir:    opts.WorkingDir,
-			Date:          opts.Now.Format("2006-01-02"),
-			Environment:   "win32-x64, Node.js " + opts.NodeVersion,
+			Date:          opts.Now.UTC().Format("2006-01-02"),
+			Environment:   "win32",
 			Structure:     []any{},
 			RecentCommits: []string{},
 		},
 		Memory:         nil,
 		Taste:          nil,
 		Skills:         nil,
-		ThreadID:       opts.ThreadID,
 		PermissionMode: "standard",
+		ThreadID:       validThreadUUID(opts.SessionID),
 		Params: types.CcParams{
 			Model:     model,
 			Messages:  ccMsgs,
@@ -153,16 +154,8 @@ func BuildCcRequest(req *types.Request, opts BuildOpts) (*types.CcRequest, []str
 			Stream:    true, // cmdc 恒流式，非流式由代理端聚合
 		},
 	}
-	if sysText == "" {
-		cc.Params.System = ""
-	} else if replaceMarkers {
-		cc.Params.System = []types.CcSystemPart{{Type: "text", Text: sysText}}
-	} else {
-		part := types.CcSystemPart{Type: "text", Text: sysText}
-		if sysCC {
-			part.CacheControl = &types.CacheControl{Type: "ephemeral"}
-		}
-		cc.Params.System = []types.CcSystemPart{part}
+	if sysText != "" {
+		cc.Params.System = sysText
 	}
 	if req.Temperature != nil {
 		cc.Params.Temperature = req.Temperature
@@ -195,7 +188,7 @@ func BuildCcRequest(req *types.Request, opts BuildOpts) (*types.CcRequest, []str
 func PrefixCacheKey(req *types.Request) string {
 	if k := req.PromptCacheKey; len(k) >= 8 {
 		sum := sha256.Sum256([]byte("prompt_cache_key:" + k))
-		return uuidShape(hex.EncodeToString(sum[:]))
+		return uuidShape(sum[:])
 	}
 	h := sha256.New()
 	sys, _ := parseSystem(req.System)
@@ -221,12 +214,30 @@ func PrefixCacheKey(req *types.Request) string {
 		first = first[:4096]
 	}
 	_, _ = fmt.Fprintf(h, "first:%s", first)
-	return uuidShape(hex.EncodeToString(h.Sum(nil)))
+	return uuidShape(h.Sum(nil))
 }
 
-// uuidShape 把十六进制摘要的前 32 个字符格式化为 UUID 形状（8-4-4-4-12）。
-func uuidShape(sum string) string {
-	return sum[0:8] + "-" + sum[8:12] + "-" + sum[12:16] + "-" + sum[16:20] + "-" + sum[20:32]
+// uuidShape 把 16 字节以上摘要格式化为合法的 RFC 4122 v4 UUID（8-4-4-4-12），
+// 确保既确定性稳定又满足严格 UUID 校验。
+func uuidShape(sum []byte) string {
+	var b [16]byte
+	copy(b[:], sum)
+	b[6] = (b[6] & 0x0f) | 0x40 // version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant 10xx
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
+// threadUUIDRe 校验 RFC 4122/9562 UUID（版本位 [1-8]、变体位 [89ab]）。
+var threadUUIDRe = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
+
+// validThreadUUID 仅当候选 ID 是合法 UUID 时回传（写入信封 threadId），
+// 非 UUID（如客户端自定义 X-Session-Id）返回空串省略。
+func validThreadUUID(s string) string {
+	if threadUUIDRe.MatchString(s) {
+		return s
+	}
+	return ""
 }
 
 // ---------- 消息解析 ----------
@@ -257,7 +268,7 @@ func parseBlocks(raw json.RawMessage) ([]types.Block, error) {
 }
 
 // parseSystem 解析 system 参数（支持 string 或 block 数组），返回拼接后的纯文本及是否包含 cache_control。
-// 信封层再按 CLI 1.96.2 的形状落地（空串或文本 part 数组），此处仅负责文本拼接与标记探测。
+// 由于 cmdc 强制要求 system 为字符串，结构化块上的缓存标记需合并并在末尾文本块合成。
 func parseSystem(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
 		return "", false
@@ -286,22 +297,14 @@ func parseSystem(raw json.RawMessage) (string, bool) {
 // ---------- user / assistant 转换 ----------
 
 // convertUser 把 Anthropic user 消息转换为 cmdc 消息序列：
-// text/image 块归入 user 消息，tool_result 块转换为独立的 tool 消息。
-// 由于 cmdc 的 tool-result 仅支持文本，tool_result 内嵌的图片会自动提取并搬迁至后续 user 消息段中。
+// 同轮内的所有 tool_result 合并进一条 {role: "tool", content: [...]} 消息（置于前，紧邻上轮 tool-call）；
+// text/image 块归入随后的 {role: "user", content: [...]} 消息。
+// 由于 cmdc 的 tool-result 仅支持文本，tool_result 内嵌的图片会自动提取并搬迁至后续 user 消息段首。
 func convertUser(pm *parsedMessage, toolNames map[string]string, warns *[]string) []types.CcMessage {
 	var out []types.CcMessage
+	var toolParts []types.CcPart
 	var userParts []types.CcPart
 	var pendingReloc []types.CcPart
-
-	// flushUser 输出当前 user 段，搬迁图片作为段首 part
-	flushUser := func() {
-		if len(userParts) > 0 {
-			parts := append(pendingReloc, userParts...)
-			pendingReloc = nil
-			out = append(out, types.CcMessage{Role: "user", Content: parts})
-			userParts = nil
-		}
-	}
 
 	for _, b := range pm.blocks {
 		switch b.Type {
@@ -311,14 +314,18 @@ func convertUser(pm *parsedMessage, toolNames map[string]string, warns *[]string
 			}
 			userParts = append(userParts, types.CcPart{Type: "text", Text: b.Text, CacheControl: ccCC(b.CacheControl)})
 		case "image":
-			uri, ok := imageToCc(b.Source)
+			img, ok := imageToCc(b.Source)
 			if !ok {
 				*warns = append(*warns, "image block with unsupported source dropped")
 				continue
 			}
-			userParts = append(userParts, types.CcPart{Type: "image", Image: uri, CacheControl: ccCC(b.CacheControl)})
+			userParts = append(userParts, types.CcPart{
+				Type:         "image",
+				Image:        img.uri,
+				MimeType:     img.mimeType,
+				CacheControl: ccCC(b.CacheControl),
+			})
 		case "tool_result":
-			flushUser()
 			name, known := toolNames[b.ToolUseID]
 			if !known {
 				// 历史记录被裁剪或压缩可能导致孤儿 tool_result（无对应 tool_use），丢弃并记录警告以避免上游校验失败
@@ -326,17 +333,17 @@ func convertUser(pm *parsedMessage, toolNames map[string]string, warns *[]string
 				continue
 			}
 			value, images := toolResultContent(b.Content, warns)
-			out = append(out, types.CcMessage{Role: "tool", Content: []types.CcPart{{
+			toolParts = append(toolParts, types.CcPart{
 				Type:         "tool-result",
 				ToolCallID:   b.ToolUseID,
 				ToolName:     name,
 				Output:       &types.CcToolOutput{Type: "text", Value: value},
 				CacheControl: ccCC(b.CacheControl),
-			}}})
+			})
 			for _, img := range images {
 				pendingReloc = append(pendingReloc,
 					types.CcPart{Type: "text", Text: "[Tool output media for call " + b.ToolUseID + "]"},
-					types.CcPart{Type: "image", Image: img},
+					types.CcPart{Type: "image", Image: img.uri, MimeType: img.mimeType},
 				)
 			}
 		case "thinking", "redacted_thinking":
@@ -347,10 +354,14 @@ func convertUser(pm *parsedMessage, toolNames map[string]string, warns *[]string
 			*warns = append(*warns, "unknown user block type dropped: "+clipWarnValue(b.Type))
 		}
 	}
-	flushUser()
-	// 尾部没有后续 user 段可并入时，搬迁图片独立成 user 消息
-	if len(pendingReloc) > 0 {
-		out = append(out, types.CcMessage{Role: "user", Content: pendingReloc})
+	if len(toolParts) > 0 {
+		out = append(out, types.CcMessage{Role: "tool", Content: toolParts})
+	}
+	if len(pendingReloc) > 0 || len(userParts) > 0 {
+		parts := make([]types.CcPart, 0, len(pendingReloc)+len(userParts))
+		parts = append(parts, pendingReloc...)
+		parts = append(parts, userParts...)
+		out = append(out, types.CcMessage{Role: "user", Content: parts})
 	}
 	return out
 }
@@ -434,10 +445,16 @@ func convertAssistant(pm *parsedMessage, opts BuildOpts, warns *[]string) []type
 	return []types.CcMessage{{Role: "assistant", Content: parts}}
 }
 
-// imageToCc Anthropic 图片源 → cmdc image 字段（data URI 或 URL 原样）。
-func imageToCc(src *types.ImageSource) (string, bool) {
+type ccImage struct {
+	uri      string
+	mimeType string
+}
+
+// imageToCc Anthropic 图片源 → cmdc image + mimeType：
+// base64 图片输出 data URI 与 mimeType；URL 图片保留原 URL，mimeType 留空。
+func imageToCc(src *types.ImageSource) (ccImage, bool) {
 	if src == nil {
-		return "", false
+		return ccImage{}, false
 	}
 	switch src.Type {
 	case "base64":
@@ -445,17 +462,20 @@ func imageToCc(src *types.ImageSource) (string, bool) {
 		if media == "" {
 			media = "image/png"
 		}
-		return "data:" + media + ";base64," + src.Data, true
+		return ccImage{
+			uri:      "data:" + media + ";base64," + src.Data,
+			mimeType: media,
+		}, true
 	case "url":
-		return src.URL, true
+		return ccImage{uri: src.URL}, true
 	default:
-		return "", false
+		return ccImage{}, false
 	}
 }
 
-// toolResultContent 解析 tool_result.content：文本块拼接为 value，
+// toolResultContent 解析 tool_result.content：文本块按 "\n" 拼接为 value，
 // 图片块提取出来等待搬迁。空内容给空串（cmdc 接受）。
-func toolResultContent(raw json.RawMessage, warns *[]string) (string, []string) {
+func toolResultContent(raw json.RawMessage, warns *[]string) (string, []ccImage) {
 	if len(raw) == 0 {
 		return "", nil
 	}
@@ -469,20 +489,20 @@ func toolResultContent(raw json.RawMessage, warns *[]string) (string, []string) 
 		return string(raw), nil
 	}
 	var texts []string
-	var images []string
+	var images []ccImage
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
 			texts = append(texts, b.Text)
 		case "image":
-			if uri, ok := imageToCc(b.Source); ok {
-				images = append(images, uri)
+			if img, ok := imageToCc(b.Source); ok {
+				images = append(images, img)
 			} else {
 				*warns = append(*warns, "image in tool_result with unsupported source dropped")
 			}
 		}
 	}
-	return strings.Join(texts, "\n\n"), images
+	return strings.Join(texts, "\n"), images
 }
 
 // ccCC 原样保留客户端 part 级 cache_control（含 ttl），仅在 type 缺失时补 "ephemeral"。
@@ -515,7 +535,7 @@ func convertTools(tools []types.Tool, warns *[]string) ([]types.CcTool, bool) {
 			replaced = append(replaced, t.Name)
 		}
 		out = append(out, types.CcTool{
-			Type:        "function",
+			// 1.96.2 工具声明仅输出 {name, description, input_schema}，不发 type
 			Name:        t.Name,
 			Description: t.Description,
 			InputSchema: schema,

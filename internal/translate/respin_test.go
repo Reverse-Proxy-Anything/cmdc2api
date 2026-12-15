@@ -1314,9 +1314,8 @@ func TestResponsesToRequest_ComposesWithBuildCcRequest(t *testing.T) {
 	if cc.Params.Model != "gpt-5-codex" || cc.Params.MaxTokens != 2048 {
 		t.Errorf("model/max_tokens = %s/%d", cc.Params.Model, cc.Params.MaxTokens)
 	}
-	sys := ccSystemText(t, cc.Params.System)
-	if sys != "sys" || cc.Params.ReasoningEffort != "high" {
-		t.Errorf("system/effort = %q/%q", sys, cc.Params.ReasoningEffort)
+	if cc.Params.System != "sys" || cc.Params.ReasoningEffort != "high" {
+		t.Errorf("system/effort = %q/%q", cc.Params.System, cc.Params.ReasoningEffort)
 	}
 	if len(cc.Params.Tools) != 1 || cc.Params.Tools[0].Name != "shell" {
 		t.Errorf("tools = %+v", cc.Params.Tools)

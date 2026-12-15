@@ -225,8 +225,12 @@ func TestStream_MissingIDGeneratesToolu(t *testing.T) {
 
 func TestMapStopReason(t *testing.T) {
 	cases := map[string]string{
-		"stop": "end_turn", "length": "max_tokens", "tool-calls": "tool_use",
-		"content-filter": "refusal", "unknown": "end_turn", "": "end_turn",
+		"stop": "end_turn", "end_turn": "end_turn",
+		"length": "max_tokens", "max_tokens": "max_tokens",
+		"tool-calls": "tool_use", "tool_calls": "tool_use", "tool_use": "tool_use",
+		"refusal": "refusal", "content_filter": "refusal", "content-filter": "refusal",
+		" REFUSAL ": "refusal", "Tool_Calls": "tool_use",
+		"unknown": "end_turn", "": "end_turn",
 	}
 	for in, want := range cases {
 		if got := MapStopReason(in); got != want {
@@ -301,4 +305,223 @@ func mustJSON(t *testing.T, v any) string {
 		t.Fatalf("marshal: %v", err)
 	}
 	return string(b)
+}
+
+func TestStream_ErrorEventStringObjectAndNilSafe(t *testing.T) {
+	t.Run("string error payload", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_s")
+		evs := tr.Feed([]byte(`{"type":"error","error":"something failed"}`))
+		if !tr.HasUpstreamError() || tr.ErrMessage() != "something failed" || tr.ErrStatus() != 0 {
+			t.Fatalf("state wrong: hasErr=%v msg=%q status=%d", tr.HasUpstreamError(), tr.ErrMessage(), tr.ErrStatus())
+		}
+		if len(evs) != 1 || evs[0].Name != "error" {
+			t.Fatalf("events = %v, want single error event", eventNames(evs))
+		}
+		var ee types.ErrorEvent
+		dataJSON(t, evs[0], &ee)
+		if ee.Error.Type != "api_error" || ee.Error.Message != "something failed" {
+			t.Errorf("error event = %+v", ee.Error)
+		}
+		if fin := tr.Finish(); len(fin) != 0 {
+			t.Errorf("Finish after string error should emit nothing, got %v", eventNames(fin))
+		}
+	})
+
+	t.Run("object error payload with statusCode and isRetryable", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_o")
+		evs := tr.Feed([]byte(`{"type":"error","error":{"message":"slow down","statusCode":429,"isRetryable":false}}`))
+		if !tr.HasUpstreamError() || tr.ErrMessage() != "slow down" || tr.ErrStatus() != 429 {
+			t.Fatalf("state wrong: hasErr=%v msg=%q status=%d", tr.HasUpstreamError(), tr.ErrMessage(), tr.ErrStatus())
+		}
+		if len(evs) != 1 || evs[0].Name != "error" {
+			t.Fatalf("events = %v, want single error event", eventNames(evs))
+		}
+		var ee types.ErrorEvent
+		dataJSON(t, evs[0], &ee)
+		if ee.Error.Type != "rate_limit_error" || ee.Error.Message != "slow down" {
+			t.Errorf("error event = %+v, want rate_limit_error", ee.Error)
+		}
+	})
+
+	t.Run("nil error field falls back to ev.Message without panicking", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_n1")
+		evs := tr.Feed([]byte(`{"type":"error","message":"top-level err"}`))
+		if !tr.HasUpstreamError() || tr.ErrMessage() != "top-level err" {
+			t.Fatalf("state wrong: hasErr=%v msg=%q", tr.HasUpstreamError(), tr.ErrMessage())
+		}
+		if len(evs) != 1 || evs[0].Name != "error" {
+			t.Fatalf("events = %v", eventNames(evs))
+		}
+	})
+
+	t.Run("missing or null error falls back to Stream error without panicking", func(t *testing.T) {
+		for _, line := range []string{
+			`{"type":"error"}`,
+			`{"type":"error","error":null}`,
+			`{"type":"error","error":123}`,
+		} {
+			tr := NewStreamTranslator("m", "msg_n2")
+			evs := tr.Feed([]byte(line))
+			if !tr.HasUpstreamError() || tr.ErrMessage() != "Stream error" {
+				t.Errorf("%s: hasErr=%v msg=%q, want Stream error", line, tr.HasUpstreamError(), tr.ErrMessage())
+			}
+			if len(evs) != 1 || evs[0].Name != "error" {
+				t.Errorf("%s: events = %v", line, eventNames(evs))
+			}
+		}
+	})
+}
+
+func TestStream_AbortEvent(t *testing.T) {
+	tr := NewStreamTranslator("m", "msg_abort")
+	var evs []types.StreamEvent
+	evs = append(evs, tr.Start()...)
+	evs = append(evs, tr.Feed([]byte(`{"type":"text-delta","text":"partial"}`))...)
+	evs = append(evs, tr.Feed([]byte(`{"type":"abort"}`))...)
+	fin := tr.Finish()
+
+	if len(fin) != 0 {
+		t.Errorf("Finish after abort must emit nothing, got %v", eventNames(fin))
+	}
+	if !tr.HasUpstreamError() || tr.ErrMessage() != "Request aborted" {
+		t.Fatalf("abort state wrong: hasErr=%v msg=%q", tr.HasUpstreamError(), tr.ErrMessage())
+	}
+	last := evs[len(evs)-1]
+	if last.Name != "error" {
+		t.Fatalf("last event = %s, want error", last.Name)
+	}
+	var ee types.ErrorEvent
+	dataJSON(t, last, &ee)
+	if ee.Error.Type != "api_error" || ee.Error.Message != "Request aborted" {
+		t.Errorf("abort error payload = %+v", ee.Error)
+	}
+}
+
+func TestStream_ToolCallArgsFallback(t *testing.T) {
+	t.Run("uses args when input absent", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_a1")
+		evs := feedAll(t, tr,
+			`{"type":"tool-call","toolCallId":"call_1","toolName":"bash","args":{"cmd":"ls"}}`,
+			`{"type":"finish","finishReason":"tool_calls","totalUsage":{"inputTokens":10,"outputTokens":15}}`,
+		)
+		agg := NewAggregator()
+		for _, e := range evs {
+			agg.Feed(e)
+		}
+		msg := agg.Message()
+		if len(msg.Content) != 1 || string(msg.Content[0].Input) != `{"cmd":"ls"}` {
+			t.Fatalf("tool_use from args wrong: %+v", msg.Content)
+		}
+		if msg.StopReason != "tool_use" {
+			t.Errorf("stop_reason = %q, want tool_use", msg.StopReason)
+		}
+	})
+
+	t.Run("uses args when input is null", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_a2")
+		evs := feedAll(t, tr,
+			`{"type":"tool-call","toolCallId":"call_2","toolName":"bash","input":null,"args":{"cmd":"pwd"}}`,
+			`{"type":"finish","finishReason":"tool_use","totalUsage":{"inputTokens":10,"outputTokens":15}}`,
+		)
+		agg := NewAggregator()
+		for _, e := range evs {
+			agg.Feed(e)
+		}
+		if got := string(agg.Message().Content[0].Input); got != `{"cmd":"pwd"}` {
+			t.Errorf("tool_use input = %s, want {\"cmd\":\"pwd\"}", got)
+		}
+	})
+
+	t.Run("input takes precedence over args", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_a3")
+		evs := feedAll(t, tr,
+			`{"type":"tool-call","toolCallId":"call_3","toolName":"bash","input":{"cmd":"from-input"},"args":{"cmd":"from-args"}}`,
+			`{"type":"finish","finishReason":"tool-calls","totalUsage":{"inputTokens":10,"outputTokens":15}}`,
+		)
+		agg := NewAggregator()
+		for _, e := range evs {
+			agg.Feed(e)
+		}
+		if got := string(agg.Message().Content[0].Input); got != `{"cmd":"from-input"}` {
+			t.Errorf("tool_use input = %s, want from-input", got)
+		}
+	})
+}
+
+func TestStream_RawFinishReasonRefusalPriority(t *testing.T) {
+	tr := NewStreamTranslator("m", "msg_ref")
+	evs := feedAll(t, tr,
+		`{"type":"text-delta","text":"I cannot help with that."}`,
+		`{"type":"finish","finishReason":"stop","rawFinishReason":"refusal","totalUsage":{"inputTokens":10,"outputTokens":8}}`,
+	)
+	if tr.StopReason() != "refusal" {
+		t.Errorf("StopReason = %q, want refusal", tr.StopReason())
+	}
+	var md types.MessageDeltaEvent
+	for _, e := range evs {
+		if e.Name == "message_delta" {
+			dataJSON(t, e, &md)
+		}
+	}
+	if md.Delta.StopReason != "refusal" {
+		t.Errorf("message_delta stop_reason = %q, want refusal", md.Delta.StopReason)
+	}
+}
+
+func TestStream_CacheWriteTokensFallbacks(t *testing.T) {
+	t.Run("cache-write-tokens fallback when totalUsage reports 0", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_cw1")
+		feedAll(t, tr,
+			`{"type":"text-delta","text":"ok"}`,
+			`{"type":"cache-write-tokens","cacheWriteTokens":320}`,
+			`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":100,"outputTokens":12,"inputTokenDetails":{"noCacheTokens":80,"cacheWriteTokens":0}}}`,
+		)
+		u := tr.DeltaUsage()
+		if u.CacheCreationInputTokens == nil || *u.CacheCreationInputTokens != 320 {
+			t.Errorf("CacheCreationInputTokens = %v, want 320", u.CacheCreationInputTokens)
+		}
+		if u.InputTokens != 80 {
+			t.Errorf("InputTokens = %d, want 80 (noCacheTokens unchanged)", u.InputTokens)
+		}
+	})
+
+	t.Run("provider-metadata 1h fallback when totalUsage and cache-write-tokens report 0", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_cw2")
+		feedAll(t, tr,
+			`{"type":"text-delta","text":"ok"}`,
+			`{"type":"provider-metadata","providerMetadata":{"anthropic":{"usage":{"cache_creation":{"ephemeral_1h_input_tokens":512}}}}}`,
+			`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":100,"outputTokens":12}}`,
+		)
+		u := tr.DeltaUsage()
+		if u.CacheCreationInputTokens == nil || *u.CacheCreationInputTokens != 512 {
+			t.Errorf("CacheCreationInputTokens = %v, want 512", u.CacheCreationInputTokens)
+		}
+	})
+
+	t.Run("totalUsage non-zero cacheWriteTokens is not overridden", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_cw3")
+		feedAll(t, tr,
+			`{"type":"text-delta","text":"ok"}`,
+			`{"type":"cache-write-tokens","cacheWriteTokens":999}`,
+			`{"type":"provider-metadata","providerMetadata":{"anthropic":{"usage":{"cache_creation":{"ephemeral_1h_input_tokens":888}}}}}`,
+			`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":100,"outputTokens":12,"inputTokenDetails":{"cacheWriteTokens":42}}}`,
+		)
+		u := tr.DeltaUsage()
+		if u.CacheCreationInputTokens == nil || *u.CacheCreationInputTokens != 42 {
+			t.Errorf("CacheCreationInputTokens = %v, want 42 from totalUsage", u.CacheCreationInputTokens)
+		}
+	})
+
+	t.Run("zero output suppresses fallback cacheWriteTokens", func(t *testing.T) {
+		tr := NewStreamTranslator("m", "msg_cw4")
+		feedAll(t, tr,
+			`{"type":"text-delta","text":"ok"}`,
+			`{"type":"cache-write-tokens","cacheWriteTokens":320}`,
+			`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":100,"outputTokens":0}}`,
+		)
+		u := tr.DeltaUsage()
+		if u.CacheCreationInputTokens != nil {
+			t.Errorf("zero output must not leak CacheCreationInputTokens, got %d", *u.CacheCreationInputTokens)
+		}
+	})
 }

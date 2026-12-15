@@ -213,43 +213,37 @@ func TestEndToEnd_StreamHappyPath(t *testing.T) {
 	gen := f.genReqs[0]
 	h := gen.headers
 	checkUpstreamHeaders(t, h)
-	// prefix 会话策略：无显式 session 头时必须带合规的 CLI x-session-id
-	if got := h.Get("x-session-id"); !cliSessionRe.MatchString(got) {
-		t.Errorf("x-session-id = %q, want sess_<16hex>", got)
+	// prefix 会话策略：无显式 session 头时必须带 x-session-id，且信封 threadId 与其一致
+	sid := h.Get("x-session-id")
+	if sid == "" {
+		t.Error("x-session-id missing")
+	}
+	if gen.body["threadId"] != sid {
+		t.Errorf("envelope threadId = %#v, want %q", gen.body["threadId"], sid)
 	}
 	if f.inits != 1 {
 		t.Errorf("fingerprint init requests = %d, want 1 (via /v1/fingerprint/record)", f.inits)
 	}
+	if v, ok := gen.body["skills"]; !ok || v != nil {
+		t.Errorf("envelope skills = (%v, %v), want (nil, true)", v, ok)
+	}
+	if cfg, ok := gen.body["config"].(map[string]any); !ok || cfg["environment"] != "win32" {
+		t.Errorf("envelope config.environment = %v, want win32", gen.body["config"])
+	}
 
 	params := gen.body["params"].(map[string]any)
-	sysParts, ok := params["system"].([]any)
-	if !ok || len(sysParts) == 0 {
-		t.Fatalf("params.system must be a text part array, got %T (%v)", params["system"], params["system"])
-	}
-	firstSys, ok := sysParts[0].(map[string]any)
-	if !ok {
-		t.Fatalf("params.system[0] not object: %T", sysParts[0])
-	}
-	if firstSys["type"] != "text" {
-		t.Errorf("params.system[0].type = %v, want text", firstSys["type"])
-	}
-	if text, _ := firstSys["text"].(string); !strings.Contains(text, "weather bot") {
-		t.Errorf("params.system[0].text = %v, want substring 'weather bot'", firstSys["text"])
-	}
-	if cc, ok := firstSys["cache_control"].(map[string]any); !ok || cc["type"] != "ephemeral" {
-		t.Errorf("params.system[0].cache_control = %v, want {type: ephemeral}", firstSys["cache_control"])
-	}
-	if v, ok := gen.body["skills"]; !ok || v != nil {
-		t.Errorf("top-level skills = %v (present=%v), want null", v, ok)
-	}
-	if tid, _ := gen.body["threadId"].(string); !uuidRe.MatchString(tid) {
-		t.Errorf("threadId = %q, want UUID", tid)
+	if sys, ok := params["system"].(string); !ok || !strings.Contains(sys, "weather bot") {
+		t.Errorf("params.system wrong: %v", params["system"])
 	}
 	if params["stream"] != true {
 		t.Error("params.stream must be true")
 	}
-	if _, ok := params["tools"].([]any); !ok {
+	if tools, ok := params["tools"].([]any); !ok || len(tools) == 0 {
 		t.Error("params.tools missing")
+	} else if t0, ok := tools[0].(map[string]any); ok {
+		if _, hasType := t0["type"]; hasType {
+			t.Errorf("1.96.2 tools must omit type field, got %v", t0)
+		}
 	}
 	// system 带 cache_control 而 part 无 → 首个 user text part 合成 ephemeral 标记
 	msgs := params["messages"].([]any)
@@ -289,17 +283,9 @@ func TestEndToEnd_SessionAffinity(t *testing.T) {
 	}
 	s1 := f.genReqs[0].headers.Get("x-session-id")
 	s2 := f.genReqs[1].headers.Get("x-session-id")
-	tid1, _ := f.genReqs[0].body["threadId"].(string)
-	tid2, _ := f.genReqs[1].body["threadId"].(string)
 	f.mu.Unlock()
-	if !cliSessionRe.MatchString(s1) {
-		t.Errorf("x-session-id = %q, want sess_<16hex>", s1)
-	}
 	if s1 == "" || s1 != s2 {
 		t.Errorf("same conversation must reuse session: %q vs %q", s1, s2)
-	}
-	if !uuidRe.MatchString(tid1) || tid1 != tid2 {
-		t.Errorf("same conversation must reuse threadId: %q vs %q", tid1, tid2)
 	}
 
 	// 显式 session 头优先
@@ -313,34 +299,18 @@ func TestEndToEnd_SessionAffinity(t *testing.T) {
 	if len(f.genReqs) != 3 {
 		t.Fatalf("generate calls = %d, want 3", len(f.genReqs))
 	}
-	s3 := f.genReqs[2].headers.Get("x-session-id")
-	wantS3 := masq.CLISessionID("explicit-session-42")
-	if s3 != wantS3 {
-		t.Errorf("explicit session header must win, got %q want %q", s3, wantS3)
+	if s3 := f.genReqs[2].headers.Get("x-session-id"); s3 != "explicit-session-42" {
+		t.Errorf("explicit session header must win, got %q", s3)
 	}
-	if s3 == s1 {
-		t.Errorf("explicit session must differ from prefix-derived CLI session: %q", s3)
-	}
-	if !cliSessionRe.MatchString(s3) {
-		t.Errorf("explicit x-session-id = %q, want sess_<16hex>", s3)
-	}
-	tid3, _ := f.genReqs[2].body["threadId"].(string)
-	if want := masq.ThreadIDForSession("explicit-session-42"); tid3 != want {
-		t.Errorf("explicit threadId = %q, want %q", tid3, want)
-	}
-	if tid3 == tid1 {
-		t.Errorf("explicit threadId must differ from prefix-derived: %q", tid3)
+	if _, hasThread := f.genReqs[2].body["threadId"]; hasThread {
+		t.Errorf("non-UUID explicit session must omit threadId, got %v", f.genReqs[2].body["threadId"])
 	}
 }
 
 func checkUpstreamHeaders(t *testing.T, h http.Header) {
 	t.Helper()
-	ua := h.Get("User-Agent")
-	if ua != "cli" {
-		t.Errorf("User-Agent = %q, want cli", ua)
-	}
-	if strings.HasPrefix(ua, "Go-http-client") {
-		t.Errorf("default Go UA leaked: %q", ua)
+	if ua := h.Get("User-Agent"); ua != "cli" {
+		t.Errorf("User-Agent = %q, want %q", ua, "cli")
 	}
 	if h.Get("Authorization") != "Bearer user_test123" {
 		t.Errorf("authorization = %q", h.Get("Authorization"))
@@ -349,7 +319,7 @@ func checkUpstreamHeaders(t *testing.T, h http.Header) {
 		t.Error("x-cli-environment missing")
 	}
 	if h.Get("x-cli-surface") != "cli" {
-		t.Errorf("x-cli-surface = %q, want cli", h.Get("x-cli-surface"))
+		t.Errorf("x-cli-surface = %q, want %q", h.Get("x-cli-surface"), "cli")
 	}
 	version := h.Get("x-command-code-version")
 	if version == "" {
@@ -357,10 +327,13 @@ func checkUpstreamHeaders(t *testing.T, h http.Header) {
 	} else if !testVersionAtLeast(version, "1.96.0") {
 		t.Errorf("x-command-code-version = %q, want >= 1.96.0", version)
 	}
-	if h.Get("x-co-flag") != "false" || h.Get("x-taste-learning") != "false" {
-		t.Error("x-co-flag/x-taste-learning missing")
+	if v := h.Get("x-co-flag"); v != "" {
+		t.Errorf("legacy x-co-flag must not be sent, got %q", v)
 	}
-	if !strings.HasPrefix(h.Get("x-project-slug"), "users-dev-projects-") {
+	if h.Get("x-taste-learning") != "false" {
+		t.Error("x-taste-learning missing")
+	}
+	if !strings.HasPrefix(h.Get("x-project-slug"), "c-users-dev-projects-") {
 		t.Errorf("x-project-slug = %q", h.Get("x-project-slug"))
 	}
 	if !traceparentRe.MatchString(h.Get("traceparent")) {
@@ -369,8 +342,6 @@ func checkUpstreamHeaders(t *testing.T, h http.Header) {
 }
 
 var traceparentRe = regexp.MustCompile(`^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`)
-var cliSessionRe = regexp.MustCompile(`^sess_[0-9a-f]{16}$`)
-var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 // testVersionAtLeast 与 masq 的版本准入判定同口径：解析前三段十进制整数比较。
 func testVersionAtLeast(v, min string) bool {
@@ -409,37 +380,6 @@ func testVersionAtLeast(v, min string) bool {
 		}
 	}
 	return true
-}
-
-// envelopeSystemText 从信封 params.system 提取纯文本：接受空串或文本 part 数组
-// （数组时拼接所有 type=="text" 的 text，用 "\n" 连接）。
-func envelopeSystemText(t *testing.T, params map[string]any) string {
-	t.Helper()
-	switch v := params["system"].(type) {
-	case string:
-		return v
-	case []any:
-		var texts []string
-		for _, raw := range v {
-			part, ok := raw.(map[string]any)
-			if !ok {
-				t.Fatalf("params.system part is not an object: %T", raw)
-			}
-			if part["type"] == "text" {
-				text, ok := part["text"].(string)
-				if !ok {
-					t.Fatalf("params.system text part malformed: %v", part)
-				}
-				texts = append(texts, text)
-			}
-		}
-		return strings.Join(texts, "\n")
-	case nil:
-		return ""
-	default:
-		t.Fatalf("params.system unexpected type %T", params["system"])
-		return ""
-	}
 }
 
 func TestEndToEnd_NonStreamAggregation(t *testing.T) {
@@ -964,5 +904,77 @@ func TestRouteAliases_E2E(t *testing.T) {
 	defer func() { _ = respResponses.Body.Close() }()
 	if respResponses.StatusCode != http.StatusOK {
 		t.Fatalf("POST /responses status = %d, want 200", respResponses.StatusCode)
+	}
+}
+
+// TestEndToEnd_StreamErrorAndAbort_1962 验证 1.96.2 流内 error（string/object+statusCode/nil）与 abort 事件的端到端映射。
+func TestEndToEnd_StreamErrorAndAbort_1962(t *testing.T) {
+	cases := []struct {
+		name       string
+		script     []string
+		wantStatus int
+		wantType   string
+		wantMsg    string
+		wantRetry  string
+	}{
+		{
+			name:       "string error payload",
+			script:     []string{`{"type":"start"}`, `{"type":"error","error":"upstream rate hit"}`},
+			wantStatus: http.StatusBadGateway,
+			wantType:   "api_error",
+			wantMsg:    "upstream rate hit",
+		},
+		{
+			name:       "object error payload with statusCode 429",
+			script:     []string{`{"type":"start"}`, `{"type":"error","error":{"message":"slow down","statusCode":429,"isRetryable":true}}`},
+			wantStatus: http.StatusTooManyRequests,
+			wantType:   "rate_limit_error",
+			wantMsg:    "slow down",
+			wantRetry:  "30",
+		},
+		{
+			name:       "nil error payload does not panic",
+			script:     []string{`{"type":"start"}`, `{"type":"error"}`},
+			wantStatus: http.StatusBadGateway,
+			wantType:   "api_error",
+			wantMsg:    "Stream error",
+		},
+		{
+			name:       "abort event before content",
+			script:     []string{`{"type":"start"}`, `{"type":"abort"}`},
+			wantStatus: http.StatusBadGateway,
+			wantType:   "api_error",
+			wantMsg:    "Request aborted",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeCC(t)
+			f.mu.Lock()
+			f.script = tc.script
+			f.mu.Unlock()
+			proxy := newProxy(t, f, nil)
+
+			// 流式（首帧前出错 → JSON 回退）
+			resp := postMessages(t, proxy, anthropicReq, map[string]string{"x-api-key": "user_test123"})
+			body := readAll(t, resp)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("stream status = %d, want %d\nbody: %s", resp.StatusCode, tc.wantStatus, body)
+			}
+			if tc.wantRetry != "" && resp.Header.Get("Retry-After") != tc.wantRetry {
+				t.Errorf("Retry-After = %q, want %q", resp.Header.Get("Retry-After"), tc.wantRetry)
+			}
+			assertAnthropicError(t, decodeJSON(t, body), tc.wantType, tc.wantMsg)
+
+			// 非流式（同状态码与错误形状）
+			nonStreamReq := strings.Replace(anthropicReq, `"stream": true`, `"stream": false`, 1)
+			resp2 := postMessages(t, proxy, nonStreamReq, map[string]string{"x-api-key": "user_test123"})
+			body2 := readAll(t, resp2)
+			if resp2.StatusCode != tc.wantStatus {
+				t.Fatalf("non-stream status = %d, want %d\nbody: %s", resp2.StatusCode, tc.wantStatus, body2)
+			}
+			assertAnthropicError(t, decodeJSON(t, body2), tc.wantType, tc.wantMsg)
+		})
 	}
 }

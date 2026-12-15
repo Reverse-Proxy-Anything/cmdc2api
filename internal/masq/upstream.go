@@ -55,7 +55,7 @@ type Model struct {
 
 func NewUpstream(base string, zdr bool, modelsTTL time.Duration, state *StateStore, ver *CCVersion) *Upstream {
 	// 官方 CLI 1.96+ 使用 HTTP/1.1 并发送 User-Agent: cli。
-	// 此处强制 HTTP/1.1 并对齐传输层指纹。
+	// 此处强制 HTTP/1.1 并覆盖 Go 默认 UA。
 	transport := &http.Transport{
 		ForceAttemptHTTP2:     false,
 		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}},
@@ -83,7 +83,6 @@ func (u *Upstream) baseHeaders(apiKey string) http.Header {
 	h.Set("User-Agent", "cli")
 	h.Set("Authorization", "Bearer "+apiKey)
 	h.Set("x-cli-environment", "production")
-	h.Set("x-cli-surface", "cli")
 	h.Set("x-command-code-version", u.versions.Get())
 	return h
 }
@@ -115,8 +114,8 @@ func (u *Upstream) EnsureInitialized(apiKey string) {
 	lcBody, _ := json.Marshal(map[string]any{
 		"eventType": "cli_session_exists",
 		"metadata": map[string]any{
-			// lifecycle sessionId 为单次预请求生成的独立临时 ID，与业务 session 无关
-			"sessionId":  "sess_" + NewHexID(8),
+			// lifecycle sessionId 为单次预请求生成的独立临时 ID（sess_<16hex>），与业务 session 无关
+			"sessionId":  newLifecycleSessionID(),
 			"cliVersion": u.versions.Get(),
 			"mode":       "interactive",
 			"os":         "win32-x64",
@@ -125,12 +124,14 @@ func (u *Upstream) EnsureInitialized(apiKey string) {
 
 	var wg sync.WaitGroup
 	for _, job := range []struct {
-		path string
-		body []byte
-		what string
+		path        string
+		body        []byte
+		what        string
+		surface     bool // lifecycle-events 携带 x-cli-surface；fingerprint/record 不携带
+		traceparent bool // lifecycle-events 携带 traceparent；fingerprint/record 不携带
 	}{
-		{"/v1/fingerprint/record", fpBody, "fingerprint"},
-		{"/v1/lifecycle-events", lcBody, "lifecycle"},
+		{"/v1/fingerprint/record", fpBody, "fingerprint", false, false},
+		{"/v1/lifecycle-events", lcBody, "lifecycle", true, true},
 	} {
 		wg.Add(1)
 		go func() {
@@ -139,7 +140,17 @@ func (u *Upstream) EnsureInitialized(apiKey string) {
 			if err != nil {
 				return
 			}
-			req.Header = u.baseHeaders(apiKey)
+			h := u.baseHeaders(apiKey)
+			if job.surface {
+				h.Set("x-cli-surface", "cli")
+			}
+			if job.traceparent {
+				h.Set("traceparent", NewTraceparent())
+			}
+			if u.zdr {
+				h.Set("x-cmd-zdr", "1")
+			}
+			req.Header = h
 			resp, err := u.fast.Do(req)
 			if err != nil {
 				slog.Warn("init request error", "what", job.what, "error", err)
@@ -171,8 +182,8 @@ func (u *Upstream) Generate(ctx context.Context, apiKey, session string, inbound
 		return nil, err
 	}
 	h := u.baseHeaders(apiKey)
-	h.Set("x-session-id", CLISessionID(session))
-	h.Set("x-co-flag", "false")
+	h.Set("x-cli-surface", "cli")
+	h.Set("x-session-id", session)
 	h.Set("x-taste-learning", "false")
 	h.Set("x-project-slug", FakeProjectSlug(session))
 	h.Set("traceparent", NewTraceparent())
@@ -196,7 +207,7 @@ func (u *Upstream) Models(apiKey string) []Model {
 	if apiKey == "" {
 		return FallbackModels
 	}
-	req, err := http.NewRequest(http.MethodGet, u.base+"/provider/v1/models?view=client", nil)
+	req, err := http.NewRequest(http.MethodGet, u.base+"/provider/v1/models", nil)
 	if err != nil {
 		return FallbackModels
 	}
@@ -280,12 +291,10 @@ func fakeProjectPath(sessionID string) string {
 	return `C:\Users\dev\projects\` + name + `-` + suffix
 }
 
-// FakeProjectSlug 生成 x-project-slug（对齐真实 CLI 的 slug 格式）。
+// FakeProjectSlug 生成 x-project-slug，对齐 1.96.2 路径 slug 格式：
+// 保留盘符前缀（如 C:\Users\dev\projects\backend-a3f2 -> c-users-dev-projects-backend-a3f2）。
 func FakeProjectSlug(sessionID string) string {
 	p := strings.ToLower(fakeProjectPath(sessionID))
-	if len(p) >= 2 && p[1] == ':' {
-		p = p[2:]
-	}
 	var b strings.Builder
 	prevDash := false
 	for _, c := range p {
@@ -298,7 +307,11 @@ func FakeProjectSlug(sessionID string) string {
 			prevDash = true
 		}
 	}
-	return strings.Trim(b.String(), "-")
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "root"
+	}
+	return slug
 }
 
 // WorkingDirForSession 生成与设备指纹 platform/arch（win32-x64）自洽的伪装工作目录。

@@ -889,8 +889,12 @@ func TestChatCompletions_UpstreamEnvelope(t *testing.T) {
 	if got := params["model"]; got != "m-chat" {
 		t.Errorf("params.model = %v", got)
 	}
-	// system 为文本 part 数组（CLI 1.96.2 信封）；system 与 developer 按书写顺序合并
-	if sys := envelopeSystemText(t, params); sys != "be terse\n\ntools are strict" {
+	// system 恒为字符串（传数组会被上游 400）；system 与 developer 按书写顺序合并
+	sys, ok := params["system"].(string)
+	if !ok {
+		t.Fatalf("params.system must be a string, got %T", params["system"])
+	}
+	if sys != "be terse\n\ntools are strict" {
 		t.Errorf("params.system = %q", sys)
 	}
 	// max_completion_tokens 是 max_tokens 的新名，同时出现时前者为准

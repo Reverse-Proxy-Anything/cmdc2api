@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/B1anYu/cmdc2api/internal/errs"
 	"github.com/B1anYu/cmdc2api/internal/masq"
 	"github.com/B1anYu/cmdc2api/internal/translate"
 	"github.com/B1anYu/cmdc2api/internal/types"
@@ -127,7 +128,7 @@ func (s *Server) runPipeline(w http.ResponseWriter, r *http.Request, pr *Pipelin
 		Now:                time.Now(),
 		NodeVersion:        s.cfg.FakeNodeVersion,
 		WorkingDir:         masq.WorkingDirForSession(session),
-		ThreadID:           masq.ThreadIDForSession(session),
+		SessionID:          session,
 		AssistantReasoning: s.cfg.AssistantReasoning,
 		CacheMarkers:       s.cfg.CacheMarkers,
 	})
@@ -248,7 +249,7 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, body io.Rea
 	sw.add(enc.Finish()...)
 
 	if tr.HasUpstreamError() {
-		status, typ, msg, retry := mapStreamEventError(tr.ErrMessage())
+		status, typ, msg, retry := resolveStreamEventError(tr)
 		slog.Warn("upstream stream error", "status", status, "message", msg)
 		if !sw.started {
 			ew.Write(w, status, typ, msg, retry)
@@ -306,7 +307,7 @@ func (s *Server) serveBuffer(w http.ResponseWriter, r *http.Request, body io.Rea
 	}
 
 	if tr.HasUpstreamError() {
-		status, typ, msg, retry := mapStreamEventError(tr.ErrMessage())
+		status, typ, msg, retry := resolveStreamEventError(tr)
 		slog.Warn("upstream stream error (non-stream)", "status", status, "message", msg)
 		ew.Write(w, status, typ, msg, retry)
 		return
@@ -321,4 +322,14 @@ func (s *Server) serveBuffer(w http.ResponseWriter, r *http.Request, body io.Rea
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = writeJSON(w, agg.Result())
+}
+
+// resolveStreamEventError 解析流内 error/abort 事件的状态码与错误类型：
+// 若上游事件对象携带显式 statusCode，优先保留该状态映射；
+// 否则复用既有的 mapStreamEventError。
+func resolveStreamEventError(tr *translate.StreamTranslator) (status int, typ, msg string, retryAfter int) {
+	if sc := tr.ErrStatus(); sc > 0 {
+		return errs.MapEventWithStatus(tr.ErrMessage(), sc)
+	}
+	return mapStreamEventError(tr.ErrMessage())
 }

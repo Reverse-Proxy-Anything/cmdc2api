@@ -1,18 +1,22 @@
 package types
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+)
 
 // ---------- cmdc 请求信封（/v1/generate 请求体） ----------
 
-// CcRequest 结构对齐官方 CLI 1.96.2 信封（/v1/generate）：
-// 顶层含 skills（null）与 threadId（UUID）；params.system 为空串或文本 part 数组。
+// CcRequest 结构对齐 command-code 1.96.2 信封（/v1/generate）。
+// 注意：params.system 当前保持字符串形态。
 type CcRequest struct {
 	Config         CcConfig `json:"config"`
 	Memory         any      `json:"memory"`
 	Taste          any      `json:"taste"`
 	Skills         any      `json:"skills"`
-	ThreadID       string   `json:"threadId,omitempty"`
 	PermissionMode string   `json:"permissionMode"`
+	ThreadID       string   `json:"threadId,omitempty"`
 	Params         CcParams `json:"params"`
 }
 
@@ -33,19 +37,12 @@ type CcParams struct {
 	Messages          []CcMessage   `json:"messages"`
 	MaxTokens         int           `json:"max_tokens"`
 	Stream            bool          `json:"stream"` // cmdc 恒为 true
-	System            any           `json:"system"`
+	System            string        `json:"system,omitempty"`
 	Temperature       *float64      `json:"temperature,omitempty"`
 	ReasoningEffort   string        `json:"reasoning_effort,omitempty"`
 	Tools             []CcTool      `json:"tools,omitempty"`
 	ToolChoice        *CcToolChoice `json:"tool_choice,omitempty"`
 	ParallelToolCalls *bool         `json:"parallel_tool_calls,omitempty"`
-}
-
-// CcSystemPart 对齐 CLI 1.96.2 的 params.system 文本 part（system 非空时为 part 数组）。
-type CcSystemPart struct {
-	Type         string        `json:"type"`
-	Text         string        `json:"text"`
-	CacheControl *CacheControl `json:"cache_control,omitempty"`
 }
 
 type CcMessage struct {
@@ -61,6 +58,7 @@ type CcPart struct {
 	Type         string          `json:"type"`
 	Text         string          `json:"text,omitempty"`
 	Image        string          `json:"image,omitempty"` // data URI 或 URL
+	MimeType     string          `json:"mimeType,omitempty"`
 	ToolCallID   string          `json:"toolCallId,omitempty"`
 	ToolName     string          `json:"toolName,omitempty"`
 	Input        json.RawMessage `json:"input,omitempty"`
@@ -73,8 +71,8 @@ type CcToolOutput struct {
 	Value string `json:"value"`
 }
 
+// CcTool 上游工具声明（仅输出 name/description/input_schema，不含 type）。
 type CcTool struct {
-	Type        string          `json:"type"` // "function"
 	Name        string          `json:"name"`
 	Description string          `json:"description"`
 	InputSchema json.RawMessage `json:"input_schema"`
@@ -89,23 +87,73 @@ type CcToolChoice struct {
 // ---------- cmdc NDJSON 响应事件 ----------
 
 // CcEvent 上游 NDJSON 一行。字段按事件类型选择性出现；
-// text-delta 的载荷字段可能是 text 或 delta，两者都收。
+// text-delta 的载荷字段可能是 text 或 delta，两者都收；
+// tool-call 的参数字段兼容 input 与 args。
 type CcEvent struct {
-	Type         string          `json:"type"`
-	Text         string          `json:"text,omitempty"`
-	Delta        string          `json:"delta,omitempty"`
-	ToolCallID   string          `json:"toolCallId,omitempty"`
-	ToolName     string          `json:"toolName,omitempty"`
-	Input        json.RawMessage `json:"input,omitempty"`
-	FinishReason string          `json:"finishReason,omitempty"`
-	TotalUsage   *CcUsage        `json:"totalUsage,omitempty"`
-	Usage        *CcUsage        `json:"usage,omitempty"`
-	Error        *CcEventError   `json:"error,omitempty"`
-	Message      string          `json:"message,omitempty"`
+	Type             string          `json:"type"`
+	Text             string          `json:"text,omitempty"`
+	Delta            string          `json:"delta,omitempty"`
+	ToolCallID       string          `json:"toolCallId,omitempty"`
+	ToolName         string          `json:"toolName,omitempty"`
+	Input            json.RawMessage `json:"input,omitempty"`
+	Args             json.RawMessage `json:"args,omitempty"`
+	FinishReason     string          `json:"finishReason,omitempty"`
+	RawFinishReason  string          `json:"rawFinishReason,omitempty"`
+	TotalUsage       *CcUsage        `json:"totalUsage,omitempty"`
+	Usage            *CcUsage        `json:"usage,omitempty"`
+	CacheWriteTokens *int            `json:"cacheWriteTokens,omitempty"`
+	ProviderMetadata json.RawMessage `json:"providerMetadata,omitempty"`
+	Error            *CcEventError   `json:"error,omitempty"`
+	Message          string          `json:"message,omitempty"`
 }
 
+// CcEventError 上游 NDJSON error 事件的 error 字段，
+// 同时兼容 JSON 字符串（如 "something failed"）与 JSON 对象（{"message":"...", "statusCode":429, "isRetryable":false}）。
 type CcEventError struct {
-	Message string `json:"message"`
+	Message     string `json:"message,omitempty"`
+	StatusCode  int    `json:"statusCode,omitempty"`
+	IsRetryable *bool  `json:"isRetryable,omitempty"`
+}
+
+func (e *CcEventError) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if !json.Valid(trimmed) {
+		return fmt.Errorf("invalid JSON in CcEventError")
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		e.Message = s
+		return nil
+	}
+	type alias CcEventError
+	var obj alias
+	if err := json.Unmarshal(trimmed, &obj); err == nil {
+		*e = CcEventError(obj)
+		return nil
+	}
+	// 非预期形态（字段类型异常或数字/数组/布尔）：尽量抢救已知字段且不阻断整条 error 事件解码。
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &raw); err == nil {
+		if m, ok := raw["message"]; ok {
+			_ = json.Unmarshal(m, &e.Message)
+		}
+		if sc, ok := raw["statusCode"]; ok {
+			var f float64
+			if json.Unmarshal(sc, &f) == nil {
+				e.StatusCode = int(f)
+			}
+		}
+		if r, ok := raw["isRetryable"]; ok {
+			var b bool
+			if json.Unmarshal(r, &b) == nil {
+				e.IsRetryable = &b
+			}
+		}
+	}
+	return nil
 }
 
 // CcUsage 上游 usage 形状（proxy.mjs normalizeUsage 观察）。

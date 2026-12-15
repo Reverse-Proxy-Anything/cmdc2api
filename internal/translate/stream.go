@@ -28,15 +28,20 @@ type StreamTranslator struct {
 	openIndex    int
 	thinkingText strings.Builder
 
-	usage         types.CcUsage
-	hasUsage      bool
-	outEstimate   int // 上游漏发 usage 时的输出 token 估算保底（按 delta 与工具调用估算）
-	stopReason    string
-	stepReasonSet bool // finish-step 已给出 stop_reason 时置为 true，防止被随后的 finish 事件覆盖
+	usage                 types.CcUsage
+	hasUsage              bool
+	capturedCacheWrite    int // cache-write-tokens 事件捕获值，totalUsage 为 0 时兜底
+	hasCapturedCacheWrite bool
+	cacheWrite1h          int // provider-metadata 1h cache_creation 兜底
+	hasCacheWrite1h       bool
+	outEstimate           int // 上游漏发 usage 时的输出 token 估算保底（按 delta 与工具调用估算）
+	stopReason            string
+	stepReasonSet         bool // finish-step 已给出 stop_reason 时置为 true，防止被随后的 finish 事件覆盖
 
 	contentStarted bool
 	hasError       bool
 	errMessage     string
+	errStatus      int
 	lastEvent      string
 	finished       bool
 }
@@ -99,17 +104,22 @@ func (t *StreamTranslator) Feed(line []byte) []types.StreamEvent {
 		out = append(out, types.NewContentBlockStart(idx, types.ToolUseBlockStart{
 			Type: "tool_use", ID: id, Name: ev.ToolName, Input: map[string]any{},
 		}))
+		// 兼容 tool-call 参数字段 input 与 args
+		rawInput := ev.Input
+		if len(rawInput) == 0 || string(bytes.TrimSpace(rawInput)) == "null" {
+			rawInput = ev.Args
+		}
 		// 上游一次性给出完整 input：通过单条 input_json_delta 承载全文
 		out = append(out, types.NewContentBlockDelta(idx, types.InputJSONDelta{
-			Type: "input_json_delta", PartialJSON: partialJSON(ev.Input),
+			Type: "input_json_delta", PartialJSON: partialJSON(rawInput),
 		}))
 		out = append(out, types.NewContentBlockStop(idx))
 		t.outEstimate += 20
 		t.contentStarted = true
 
 	case "finish-step":
-		if ev.FinishReason != "" {
-			t.stopReason = MapStopReason(ev.FinishReason)
+		if r := finishEventStopReason(ev.FinishReason, ev.RawFinishReason); r != "" {
+			t.stopReason = r
 			t.stepReasonSet = true
 		}
 		if ev.Usage != nil {
@@ -126,29 +136,60 @@ func (t *StreamTranslator) Feed(line []byte) []types.StreamEvent {
 			t.hasUsage = true
 		}
 		if !t.stepReasonSet {
-			if ev.FinishReason != "" {
-				t.stopReason = MapStopReason(ev.FinishReason)
+			if r := finishEventStopReason(ev.FinishReason, ev.RawFinishReason); r != "" {
+				t.stopReason = r
 			} else if t.stopReason == "" {
 				t.stopReason = "end_turn"
 			}
 		}
 
+	case "cache-write-tokens":
+		if ev.CacheWriteTokens != nil && *ev.CacheWriteTokens >= 0 {
+			t.capturedCacheWrite = *ev.CacheWriteTokens
+			t.hasCapturedCacheWrite = true
+		}
+
+	case "provider-metadata":
+		if n, ok := extract1hCacheWriteTokens(ev.ProviderMetadata); ok {
+			t.cacheWrite1h = n
+			t.hasCacheWrite1h = true
+		}
+
 	case "error":
+		// 兼容字符串、对象与 null/缺失形态的流式错误载荷
 		t.hasError = true
-		msg := ev.Error.Message
+		var msg string
+		var statusCode int
+		if ev.Error != nil {
+			msg = ev.Error.Message
+			statusCode = ev.Error.StatusCode
+		}
 		if msg == "" {
 			msg = ev.Message
 		}
 		if msg == "" {
-			msg = "Unknown CC error"
+			msg = "Stream error"
 		}
 		t.errMessage = msg
-		_, typ, _, _ := errs.MapEvent(msg)
+		t.errStatus = statusCode
+		_, typ, _, _ := errs.MapEventWithStatus(msg, statusCode)
+		out = append(out, types.NewErrorEvent(typ, msg))
+
+	case "abort":
+		// 收到 abort 事件视为请求中止，发错误事件并阻断正常收尾
+		t.hasError = true
+		msg := ev.Message
+		if msg == "" {
+			msg = "Request aborted"
+		}
+		t.errMessage = msg
+		t.errStatus = 0
+		_, typ, _, _ := errs.MapEventWithStatus(msg, 0)
 		out = append(out, types.NewErrorEvent(typ, msg))
 
 	default:
 		// start / start-step / text-start / reasoning-start / text-end /
-		// reasoning-end / provider-metadata / tool-input-* / tool-error：
+		// reasoning-end / tool-input-* / tool-error / tool-result：
 		// 信号与增量协议事件，无用户可见内容
 	}
 	return out
@@ -186,6 +227,15 @@ func (t *StreamTranslator) DeltaUsage() types.DeltaUsage {
 	if u.InputTokenDetails != nil {
 		cacheWrite = u.InputTokenDetails.CacheWriteTokens
 		noCache = u.InputTokenDetails.NoCacheTokens
+	}
+	// totalUsage 未报告 cacheWriteTokens 时，按 cache-write-tokens → provider-metadata (ephemeral_1h_input_tokens) 顺序兜底；
+	// 零输出时不透出，保持反虚假计费不变式。
+	if cacheWrite == 0 && t.OutputTokens() > 0 {
+		if t.hasCapturedCacheWrite && t.capturedCacheWrite > 0 {
+			cacheWrite = t.capturedCacheWrite
+		} else if t.hasCacheWrite1h && t.cacheWrite1h > 0 {
+			cacheWrite = t.cacheWrite1h
+		}
 	}
 	var ccPtr *int
 	if cacheWrite > 0 {
@@ -230,12 +280,13 @@ func (t *StreamTranslator) OutputTokens() int {
 	return t.outEstimate
 }
 
-func (t *StreamTranslator) HasUpstreamError() bool   { return t.hasError }
-func (t *StreamTranslator) ErrMessage() string       { return t.errMessage }
-func (t *StreamTranslator) ContentStarted() bool     { return t.contentStarted }
-func (t *StreamTranslator) LastEvent() string        { return t.lastEvent }
-func (t *StreamTranslator) StopReason() string       { return t.stopReason }
-func (t *StreamTranslator) MessageID() string        { return t.messageID }
+func (t *StreamTranslator) HasUpstreamError() bool { return t.hasError }
+func (t *StreamTranslator) ErrMessage() string     { return t.errMessage }
+func (t *StreamTranslator) ErrStatus() int         { return t.errStatus }
+func (t *StreamTranslator) ContentStarted() bool   { return t.contentStarted }
+func (t *StreamTranslator) LastEvent() string      { return t.lastEvent }
+func (t *StreamTranslator) StopReason() string     { return t.stopReason }
+func (t *StreamTranslator) MessageID() string      { return t.messageID }
 
 // ---------- 块生命周期 ----------
 
@@ -276,18 +327,61 @@ func (t *StreamTranslator) startBlock(typ string) []types.StreamEvent {
 
 // MapStopReason cmdc finishReason → Anthropic stop_reason。
 func MapStopReason(cc string) string {
-	switch cc {
-	case "stop":
+	switch strings.ToLower(strings.TrimSpace(cc)) {
+	case "stop", "end_turn":
 		return "end_turn"
-	case "length":
+	case "length", "max_tokens":
 		return "max_tokens"
-	case "tool-calls":
+	case "tool-calls", "tool_calls", "tool_use":
 		return "tool_use"
-	case "content-filter":
+	case "refusal", "content_filter", "content-filter":
 		return "refusal"
 	default:
 		return "end_turn"
 	}
+}
+
+// finishEventStopReason 当 finishReason 或 rawFinishReason 任一命中拒答集合时优先归为 "refusal"。
+func finishEventStopReason(finishReason, rawFinishReason string) string {
+	if MapStopReason(finishReason) == "refusal" || MapStopReason(rawFinishReason) == "refusal" {
+		return "refusal"
+	}
+	if finishReason != "" {
+		return MapStopReason(finishReason)
+	}
+	if rawFinishReason != "" {
+		return MapStopReason(rawFinishReason)
+	}
+	return ""
+}
+
+// extract1hCacheWriteTokens 提取 provider-metadata 中的 1h 缓存写入 token 数。
+func extract1hCacheWriteTokens(raw json.RawMessage) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var pm struct {
+		Anthropic *struct {
+			Usage *struct {
+				CacheCreation *struct {
+					Ephemeral1hInputTokens *int `json:"ephemeral_1h_input_tokens"`
+				} `json:"cache_creation"`
+			} `json:"usage"`
+		} `json:"anthropic"`
+	}
+	if err := json.Unmarshal(raw, &pm); err != nil {
+		return 0, false
+	}
+	if pm.Anthropic == nil || pm.Anthropic.Usage == nil ||
+		pm.Anthropic.Usage.CacheCreation == nil ||
+		pm.Anthropic.Usage.CacheCreation.Ephemeral1hInputTokens == nil {
+		return 0, false
+	}
+	n := *pm.Anthropic.Usage.CacheCreation.Ephemeral1hInputTokens
+	if n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // partialJSON 上游 tool-call 的 input 可能是对象或 JSON 字符串，统一为

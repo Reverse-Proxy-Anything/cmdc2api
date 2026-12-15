@@ -37,15 +37,44 @@ func MapStatus(ccStatus int) (status int, typ string, retryAfter int) {
 }
 
 // StatusFromMessage 从流内 error 事件的消息里提取上游状态码。
-// cmdc 把状态拼在消息前缀里，形如 "<500> internal error"。
-var statusRe = regexp.MustCompile(`^<(\d{3})>`)
+// 兼容两类格式：
+//  1. 历史前缀 "<500> internal error"；
+//  2. 内嵌 JSON 错误："429 {\"error\":{\"type\":...,\"message\":...}}"。
+var (
+	statusRe      = regexp.MustCompile(`^<(\d{3})>`)
+	plainStatusRe = regexp.MustCompile(`^\d{3}$`)
+)
 
-func StatusFromMessage(msg string) int {
+func statusFromMessage(msg string) (int, bool) {
 	if m := statusRe.FindStringSubmatch(msg); m != nil {
 		var code int
 		if _, err := fmt.Sscanf(m[1], "%d", &code); err == nil {
-			return code
+			return code, true
 		}
+	}
+	if idx := strings.IndexByte(msg, '{'); idx > 0 {
+		prefix := strings.TrimSpace(msg[:idx])
+		if plainStatusRe.MatchString(prefix) {
+			var embedded struct {
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal([]byte(msg[idx:]), &embedded) == nil &&
+				embedded.Error != nil && embedded.Error.Message != "" {
+				var code int
+				if _, err := fmt.Sscanf(prefix, "%d", &code); err == nil {
+					return code, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func StatusFromMessage(msg string) int {
+	if code, ok := statusFromMessage(msg); ok {
+		return code
 	}
 	return 502
 }
@@ -85,12 +114,26 @@ func Map(ccStatus int, body []byte) (status int, typ, message string, retryAfter
 	return status, typ, ExtractMessage(body, ccStatus), retryAfter
 }
 
-// MapEvent 映射流内 error 事件。
+// MapEvent 映射流内 error 事件（无结构化 statusCode 时走消息解析）。
 func MapEvent(message string) (status int, typ, msg string, retryAfter int) {
+	return MapEventWithStatus(message, 0)
+}
+
+// MapEventWithStatus 映射流内 error 事件：
+// 优先采用消息内嵌状态码（"<NNN>" 或 "NNN {...}"），
+// 其次采用事件对象携带的 statusCode（>0），最后兜底 502。
+func MapEventWithStatus(message string, statusCode int) (status int, typ, msg string, retryAfter int) {
 	if message == "" {
-		message = "Unknown CC error"
+		message = "Stream error"
 	}
-	status = StatusFromMessage(message)
-	status, typ, retryAfter = MapStatus(status)
+	ccStatus, ok := statusFromMessage(message)
+	if !ok {
+		if statusCode > 0 {
+			ccStatus = statusCode
+		} else {
+			ccStatus = 502
+		}
+	}
+	status, typ, retryAfter = MapStatus(ccStatus)
 	return status, typ, message, retryAfter
 }
