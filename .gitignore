@@ -13,3 +13,8 @@
 # 环境与密钥
 .env
 .env.*
+
+# 本地配置与参考包（不入库）
+/GEMINI.md
+/doc_2026-12-14_00-25-09.agents.zip
+*:Zone.Identifier
