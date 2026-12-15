@@ -201,7 +201,7 @@ func TestIdleReader(t *testing.T) {
 func stallingProxy(t *testing.T, f *fakeCC, lines []string, mutate func(*config.Config)) *httptest.Server {
 	t.Helper()
 	return newChatProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			f.serve(w, r) // 指纹/生命周期/models 等前置请求照常
 			return
 		}

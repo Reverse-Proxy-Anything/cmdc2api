@@ -2,17 +2,18 @@ package types
 
 import "encoding/json"
 
-// ---------- cmdc 请求信封（/alpha/generate 请求体） ----------
+// ---------- cmdc 请求信封（/v1/generate 请求体） ----------
 
-// CcRequest 结构对齐真实 CLI 抓包（proxy.mjs buildCcRequest）。
-// 注意：params.system 恒为字符串，数组会被上游直接拒（400 Validation error）。
+// CcRequest 结构对齐官方 CLI 1.96.2 信封（/v1/generate）：
+// 顶层含 skills（null）与 threadId（UUID）；params.system 为空串或文本 part 数组。
 type CcRequest struct {
-	Config         CcConfig  `json:"config"`
-	Memory         any       `json:"memory"`
-	Taste          any       `json:"taste"`
-	Skills         string    `json:"skills"`
-	PermissionMode string    `json:"permissionMode"`
-	Params         CcParams  `json:"params"`
+	Config         CcConfig `json:"config"`
+	Memory         any      `json:"memory"`
+	Taste          any      `json:"taste"`
+	Skills         any      `json:"skills"`
+	ThreadID       string   `json:"threadId,omitempty"`
+	PermissionMode string   `json:"permissionMode"`
+	Params         CcParams `json:"params"`
 }
 
 type CcConfig struct {
@@ -32,12 +33,19 @@ type CcParams struct {
 	Messages          []CcMessage   `json:"messages"`
 	MaxTokens         int           `json:"max_tokens"`
 	Stream            bool          `json:"stream"` // cmdc 恒为 true
-	System            string        `json:"system,omitempty"`
+	System            any           `json:"system"`
 	Temperature       *float64      `json:"temperature,omitempty"`
 	ReasoningEffort   string        `json:"reasoning_effort,omitempty"`
 	Tools             []CcTool      `json:"tools,omitempty"`
 	ToolChoice        *CcToolChoice `json:"tool_choice,omitempty"`
 	ParallelToolCalls *bool         `json:"parallel_tool_calls,omitempty"`
+}
+
+// CcSystemPart 对齐 CLI 1.96.2 的 params.system 文本 part（system 非空时为 part 数组）。
+type CcSystemPart struct {
+	Type         string        `json:"type"`
+	Text         string        `json:"text"`
+	CacheControl *CacheControl `json:"cache_control,omitempty"`
 }
 
 type CcMessage struct {

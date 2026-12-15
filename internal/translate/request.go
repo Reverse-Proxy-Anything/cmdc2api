@@ -21,6 +21,7 @@ type BuildOpts struct {
 	Now                time.Time
 	NodeVersion        string // 伪装的 Node.js 版本（如 "v22.21.0"）
 	WorkingDir         string // win32 风格伪装路径，由会话派生
+	ThreadID           string // 信封顶层 threadId（UUID，由会话派生）
 	AssistantReasoning bool   // 将 assistant thinking 块回传上游（对齐 CC CLI 并避免多轮思考 502）
 	// CacheMarkers 缓存断点策略：
 	// "" / "respect"（默认：透传客户端 part 级标记，缺失时在末尾合成）；
@@ -142,7 +143,8 @@ func BuildCcRequest(req *types.Request, opts BuildOpts) (*types.CcRequest, []str
 		},
 		Memory:         nil,
 		Taste:          nil,
-		Skills:         "",
+		Skills:         nil,
+		ThreadID:       opts.ThreadID,
 		PermissionMode: "standard",
 		Params: types.CcParams{
 			Model:     model,
@@ -151,8 +153,16 @@ func BuildCcRequest(req *types.Request, opts BuildOpts) (*types.CcRequest, []str
 			Stream:    true, // cmdc 恒流式，非流式由代理端聚合
 		},
 	}
-	if sysText != "" {
-		cc.Params.System = sysText
+	if sysText == "" {
+		cc.Params.System = ""
+	} else if replaceMarkers {
+		cc.Params.System = []types.CcSystemPart{{Type: "text", Text: sysText}}
+	} else {
+		part := types.CcSystemPart{Type: "text", Text: sysText}
+		if sysCC {
+			part.CacheControl = &types.CacheControl{Type: "ephemeral"}
+		}
+		cc.Params.System = []types.CcSystemPart{part}
 	}
 	if req.Temperature != nil {
 		cc.Params.Temperature = req.Temperature
@@ -247,7 +257,7 @@ func parseBlocks(raw json.RawMessage) ([]types.Block, error) {
 }
 
 // parseSystem 解析 system 参数（支持 string 或 block 数组），返回拼接后的纯文本及是否包含 cache_control。
-// 由于 cmdc 强制要求 system 为字符串，结构化块上的缓存标记需合并并在末尾文本块合成。
+// 信封层再按 CLI 1.96.2 的形状落地（空串或文本 part 数组），此处仅负责文本拼接与标记探测。
 func parseSystem(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
 		return "", false

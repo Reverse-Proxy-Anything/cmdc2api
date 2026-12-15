@@ -49,7 +49,7 @@ func postChat(t *testing.T, proxy *httptest.Server, body string, headers map[str
 }
 
 // newChatProxy 与 server_test.go 的 newProxy 同构（同配置、同假上游装配），
-// 但允许注入任意上游 handler：中途断流场景需要在 /alpha/generate 上劫持连接，
+// 但允许注入任意上游 handler：中途断流场景需要在 /v1/generate 上劫持连接，
 // 而 fakeCC 只能写完整响应，做不到半截关闭。
 func newChatProxy(t *testing.T, up http.Handler, mutate func(*config.Config)) *httptest.Server {
 	t.Helper()
@@ -570,7 +570,7 @@ func TestChatCompletions_ErrorBeforeContent(t *testing.T) {
 func truncatedProxy(t *testing.T, f *fakeCC, lines []string) *httptest.Server {
 	t.Helper()
 	return newChatProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/alpha/generate" {
+		if r.URL.Path != "/v1/generate" {
 			f.serve(w, r) // 指纹/生命周期/models 等前置请求照常
 			return
 		}
@@ -889,12 +889,8 @@ func TestChatCompletions_UpstreamEnvelope(t *testing.T) {
 	if got := params["model"]; got != "m-chat" {
 		t.Errorf("params.model = %v", got)
 	}
-	// system 恒为字符串（传数组会被上游 400）；system 与 developer 按书写顺序合并
-	sys, ok := params["system"].(string)
-	if !ok {
-		t.Fatalf("params.system must be a string, got %T", params["system"])
-	}
-	if sys != "be terse\n\ntools are strict" {
+	// system 为文本 part 数组（CLI 1.96.2 信封）；system 与 developer 按书写顺序合并
+	if sys := envelopeSystemText(t, params); sys != "be terse\n\ntools are strict" {
 		t.Errorf("params.system = %q", sys)
 	}
 	// max_completion_tokens 是 max_tokens 的新名，同时出现时前者为准

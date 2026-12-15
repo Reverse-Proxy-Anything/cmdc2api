@@ -47,10 +47,10 @@ var fingerprintTZs = []string{
 	"Australia/Sydney", "Pacific/Auckland",
 }
 
-// Fingerprint 与上游 /alpha/fingerprint/record 的请求体逐字段对应。
+// Fingerprint 与上游 /v1/fingerprint/record 的请求体逐字段对应。
 type Fingerprint struct {
-	Thumbmark  string            `json:"thumbmark"`
-	Components FingerprintComps  `json:"components"`
+	Thumbmark  string           `json:"thumbmark"`
+	Components FingerprintComps `json:"components"`
 }
 
 type FingerprintComps struct {

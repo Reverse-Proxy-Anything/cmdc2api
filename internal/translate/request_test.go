@@ -24,7 +24,29 @@ func testOpts() BuildOpts {
 		Now:                time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC),
 		NodeVersion:        "v22.21.0",
 		WorkingDir:         `C:\Users\dev\projects\app-a3f2`,
+		ThreadID:           "11111111-1111-5111-8111-111111111111",
 		AssistantReasoning: true,
+	}
+}
+
+// ccSystemText 从信封 params.system 中提取纯文本：接受空串或 CLI 1.96.2 的文本 part 数组
+// （数组时用 "\n" 拼接各 text part）。
+func ccSystemText(t *testing.T, sys any) string {
+	t.Helper()
+	switch v := sys.(type) {
+	case string:
+		return v
+	case []types.CcSystemPart:
+		var texts []string
+		for _, p := range v {
+			if p.Type == "text" {
+				texts = append(texts, p.Text)
+			}
+		}
+		return strings.Join(texts, "\n")
+	default:
+		t.Fatalf("unexpected params.system type %T", sys)
+		return ""
 	}
 }
 
@@ -38,12 +60,23 @@ func TestBuildCcRequest_SystemArrayToStringAndCacheMarker(t *testing.T) {
 		],
 		"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
 	}`)
-	cc, _ := BuildCcRequest(req, testOpts())
+	opts := testOpts()
+	cc, _ := BuildCcRequest(req, opts)
 
-	if got, want := cc.Params.System, "You are helpful.\nBe concise."; got != want {
+	sysParts, ok := cc.Params.System.([]types.CcSystemPart)
+	if !ok || len(sysParts) != 1 {
+		t.Fatalf("params.system = %#v, want single-part []types.CcSystemPart", cc.Params.System)
+	}
+	if got, want := ccSystemText(t, cc.Params.System), "You are helpful.\nBe concise."; got != want {
 		t.Errorf("system = %q, want %q", got, want)
 	}
-	// system 上的 cache_control 无法落在字符串上 → 应在首个 user 消息 text part 合成标记
+	if sysParts[0].Type != "text" {
+		t.Errorf("system part type = %q, want text", sysParts[0].Type)
+	}
+	if cc := sysParts[0].CacheControl; cc == nil || cc.Type != "ephemeral" {
+		t.Errorf("system part cache_control missing: %+v", sysParts[0])
+	}
+	// system 上的 cache_control 仍需折算到首个 user 消息 text part 合成标记（落点逻辑不变）
 	if len(cc.Params.Messages) != 1 {
 		t.Fatalf("messages = %d, want 1", len(cc.Params.Messages))
 	}
@@ -64,14 +97,42 @@ func TestBuildCcRequest_SystemArrayToStringAndCacheMarker(t *testing.T) {
 	if _, ok := raw["memory"]; !ok {
 		t.Error("memory field must be present (null)")
 	}
+	if v, ok := raw["skills"]; !ok || v != nil {
+		t.Errorf("skills = %#v (present=%v), want null", v, ok)
+	}
+	if got, _ := raw["threadId"].(string); got != opts.ThreadID {
+		t.Errorf("threadId = %q, want %q", got, opts.ThreadID)
+	}
 	params := raw["params"].(map[string]any)
 	if v, ok := params["system"]; !ok {
 		t.Error("params.system must be present")
-	} else if _, isStr := v.(string); !isStr {
-		t.Errorf("params.system must be string, got %T", v)
+	} else if arr, isArr := v.([]any); !isArr || len(arr) != 1 {
+		t.Errorf("params.system must be single-part array, got %T (%v)", v, v)
 	}
 	if cfg := raw["config"].(map[string]any); cfg["environment"] != "win32-x64, Node.js v22.21.0" {
 		t.Errorf("environment = %v", cfg["environment"])
+	}
+
+	// 空 system：params.system 恒存在且为空串
+	empty := parseReq(t, `{"max_tokens": 10, "messages": [{"role": "user", "content": "hi"}]}`)
+	ecc, _ := BuildCcRequest(empty, testOpts())
+	if v, ok := ecc.Params.System.(string); !ok || v != "" {
+		t.Errorf("empty system = %#v, want \"\"", ecc.Params.System)
+	}
+	eb, _ := json.Marshal(ecc)
+	var eraw map[string]any
+	_ = json.Unmarshal(eb, &eraw)
+	eparams := eraw["params"].(map[string]any)
+	if v, ok := eparams["system"]; !ok || v != "" {
+		t.Errorf("empty params.system wire = %#v (present=%v), want \"\"", v, ok)
+	}
+
+	// 非 replace 且入站无 system 缓存标记：part 不带 cache_control
+	plain := parseReq(t, `{"max_tokens": 10, "system": "plain sys", "messages": [{"role": "user", "content": "hi"}]}`)
+	pcc, _ := BuildCcRequest(plain, testOpts())
+	pparts, ok := pcc.Params.System.([]types.CcSystemPart)
+	if !ok || len(pparts) != 1 || pparts[0].Text != "plain sys" || pparts[0].CacheControl != nil {
+		t.Errorf("plain system part = %#v, want text-only part without cache_control", pcc.Params.System)
 	}
 }
 
@@ -615,6 +676,13 @@ func TestBuildCcRequest_ReplaceMarkersStripsAndSynthesizesAtTail(t *testing.T) {
 	opts := testOpts()
 	opts.CacheMarkers = "replace"
 	cc, warns := BuildCcRequest(req, opts)
+	sysParts, ok := cc.Params.System.([]types.CcSystemPart)
+	if !ok || len(sysParts) != 1 {
+		t.Fatalf("params.system = %#v, want single-part array", cc.Params.System)
+	}
+	if sysParts[0].Type != "text" || sysParts[0].Text != "sys" || sysParts[0].CacheControl != nil {
+		t.Errorf("replace-mode system part = %+v, want text-only without cache_control", sysParts[0])
+	}
 	msgs := cc.Params.Messages
 	// 客户端标记被剥掉
 	if m := msgs[0].Content[0]; m.CacheControl != nil {

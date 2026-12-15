@@ -1,6 +1,7 @@
 package masq
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/B1anYu/cmdc2api/internal/types"
 )
 
 func TestFakeProjectSlug_HexHead(t *testing.T) {
@@ -143,6 +146,173 @@ func TestStateStore_PersistAcrossReload(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "user_abc123") {
 		t.Error("plaintext api key must never be persisted")
+	}
+}
+
+func TestCLISessionID_ShapeAndStability(t *testing.T) {
+	re := regexp.MustCompile(`^sess_[0-9a-f]{16}$`)
+	a := CLISessionID("internal-session-a")
+	if !re.MatchString(a) {
+		t.Fatalf("CLISessionID shape = %q, want sess_<16hex>", a)
+	}
+	if b := CLISessionID("internal-session-a"); b != a {
+		t.Errorf("CLISessionID not stable: %q vs %q", a, b)
+	}
+	if other := CLISessionID("internal-session-b"); other == a {
+		t.Errorf("distinct sessions collide: %q", a)
+	}
+	const compliant = "sess_0123456789abcdef"
+	if got := CLISessionID(compliant); got != compliant {
+		t.Errorf("compliant session must pass through: got %q, want %q", got, compliant)
+	}
+}
+
+func TestThreadIDForSession_UUIDAndStability(t *testing.T) {
+	re := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	a := ThreadIDForSession("internal-session-a")
+	if !re.MatchString(a) {
+		t.Fatalf("ThreadIDForSession = %q, want UUID v5 shape", a)
+	}
+	if b := ThreadIDForSession("internal-session-a"); b != a {
+		t.Errorf("ThreadIDForSession not stable: %q vs %q", a, b)
+	}
+	if other := ThreadIDForSession("internal-session-b"); other == a {
+		t.Errorf("distinct sessions collide: %q", a)
+	}
+}
+
+func TestCCVersion_FallbackAndFloor(t *testing.T) {
+	c := NewCCVersion()
+	if got := c.Get(); got != "1.96.2" {
+		t.Fatalf("fallback version = %q, want 1.96.2", got)
+	}
+	if c.set("1.95.0") {
+		t.Error("set(1.95.0) must be rejected (below 1.96.0 floor)")
+	}
+	if got := c.Get(); got != "1.96.2" {
+		t.Errorf("version after rejected set = %q, want 1.96.2", got)
+	}
+	if !c.set("1.96.1") {
+		t.Fatal("set(1.96.1) must be accepted")
+	}
+	if got := c.Get(); got != "1.96.1" {
+		t.Errorf("version after accepted set = %q, want 1.96.1", got)
+	}
+}
+
+func TestVersionAtLeast(t *testing.T) {
+	cases := []struct {
+		v, min string
+		want   bool
+	}{
+		{"1.96.0", "1.96.0", true},
+		{"1.96.2", "1.96.0", true},
+		{"1.97.0", "1.96.0", true},
+		{"2.0.0", "1.96.0", true},
+		{"1.95.9", "1.96.0", false},
+		{"v1.96.0", "1.96.0", true},
+		{"1.96.2", "v1.96.0", true},
+		{"1.96", "1.96.0", false},
+		{"", "1.96.0", false},
+		{"1.96.0-beta", "1.96.0", false},
+		{"abc", "1.96.0", false},
+	}
+	for _, tc := range cases {
+		if got := versionAtLeast(tc.v, tc.min); got != tc.want {
+			t.Errorf("versionAtLeast(%q, %q) = %v, want %v", tc.v, tc.min, got, tc.want)
+		}
+	}
+}
+
+func TestUpstream_GenerateV1AdmissionHeaders(t *testing.T) {
+	type captured struct {
+		path   string
+		method string
+		header http.Header
+	}
+	var mu sync.Mutex
+	var reqs []captured
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		reqs = append(reqs, captured{path: r.URL.Path, method: r.Method, header: r.Header.Clone()})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = w.Write([]byte("{\"type\":\"start\"}\n"))
+	}))
+	defer srv.Close()
+
+	u := newTestUpstream(t, srv.URL, time.Minute)
+	session := "internal-session-key"
+	resp, err := u.Generate(context.Background(), "user_test123", session, http.Header{}, &types.CcRequest{})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(reqs) != 1 {
+		t.Fatalf("upstream requests = %d, want 1", len(reqs))
+	}
+	req := reqs[0]
+	if req.path != "/v1/generate" {
+		t.Errorf("path = %q, want /v1/generate", req.path)
+	}
+	if req.method != http.MethodPost {
+		t.Errorf("method = %q, want POST", req.method)
+	}
+	h := req.header
+	if got := h.Get("User-Agent"); got != "cli" {
+		t.Errorf("User-Agent = %q, want cli", got)
+	}
+	if ua := h.Values("User-Agent"); len(ua) != 1 {
+		t.Errorf("User-Agent values = %v, want exactly one", ua)
+	}
+	if got := h.Get("x-cli-surface"); got != "cli" {
+		t.Errorf("x-cli-surface = %q, want cli", got)
+	}
+	if got := h.Get("x-cli-environment"); got != "production" {
+		t.Errorf("x-cli-environment = %q, want production", got)
+	}
+	if got := h.Get("x-command-code-version"); got != "1.96.2" {
+		t.Errorf("x-command-code-version = %q, want 1.96.2", got)
+	}
+	if got, want := h.Get("x-session-id"), CLISessionID(session); got != want {
+		t.Errorf("x-session-id = %q, want %q", got, want)
+	}
+}
+
+func TestUpstream_EnsureInitializedV1Paths(t *testing.T) {
+	var mu sync.Mutex
+	headers := map[string]http.Header{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		headers[r.URL.Path] = r.Header.Clone()
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	u := newTestUpstream(t, srv.URL, time.Minute)
+	u.EnsureInitialized("user_test123")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(headers) != 2 {
+		t.Fatalf("init paths = %d, want exactly 2", len(headers))
+	}
+	for _, want := range []string{"/v1/fingerprint/record", "/v1/lifecycle-events"} {
+		h, ok := headers[want]
+		if !ok {
+			t.Errorf("missing init path %q", want)
+			continue
+		}
+		if got := h.Get("User-Agent"); got != "cli" {
+			t.Errorf("%s User-Agent = %q, want cli", want, got)
+		}
+		if got := h.Get("x-cli-surface"); got != "cli" {
+			t.Errorf("%s x-cli-surface = %q, want cli", want, got)
+		}
 	}
 }
 

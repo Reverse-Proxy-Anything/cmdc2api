@@ -127,6 +127,7 @@ func (s *Server) runPipeline(w http.ResponseWriter, r *http.Request, pr *Pipelin
 		Now:                time.Now(),
 		NodeVersion:        s.cfg.FakeNodeVersion,
 		WorkingDir:         masq.WorkingDirForSession(session),
+		ThreadID:           masq.ThreadIDForSession(session),
 		AssistantReasoning: s.cfg.AssistantReasoning,
 		CacheMarkers:       s.cfg.CacheMarkers,
 	})

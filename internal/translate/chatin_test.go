@@ -676,8 +676,8 @@ func TestChatToRequest_ComposesWithBuildCcRequest(t *testing.T) {
 	if cc.Params.Model != "gpt-4o" || cc.Params.MaxTokens != 512 {
 		t.Errorf("model/max_tokens = %s/%d", cc.Params.Model, cc.Params.MaxTokens)
 	}
-	if cc.Params.System != "sys" {
-		t.Errorf("system = %q", cc.Params.System)
+	if got := ccSystemText(t, cc.Params.System); got != "sys" {
+		t.Errorf("system = %q", got)
 	}
 	if cc.Params.ReasoningEffort != "high" {
 		t.Errorf("reasoning_effort = %q", cc.Params.ReasoningEffort)

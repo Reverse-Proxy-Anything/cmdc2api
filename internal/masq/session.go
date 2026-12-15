@@ -2,10 +2,12 @@ package masq
 
 import (
 	crand "crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"log/slog"
 	mrand "math/rand/v2"
 	"net/http"
+	"regexp"
 	"sync"
 	"time"
 )
@@ -81,6 +83,33 @@ func newUUID() string {
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
+	return formatUUID(b)
+}
+
+var cliSessionIDRe = regexp.MustCompile(`^sess_[0-9a-f]{16}$`)
+
+// CLISessionID 把内部会话键映射为官方 CLI 的 x-session-id 头形状（sess_ + 16 位小写 hex）。
+// 已合规的输入原样保留；否则取 sha256("cli-session:"+session) 前 8 字节。
+func CLISessionID(session string) string {
+	if cliSessionIDRe.MatchString(session) {
+		return session
+	}
+	sum := sha256.Sum256([]byte("cli-session:" + session))
+	return "sess_" + hex.EncodeToString(sum[:8])
+}
+
+// ThreadIDForSession 由内部会话键确定性派生信封 threadId（UUID v5 形状）：
+// sha256("thread:"+session) 前 16 字节，置版本 5 与 RFC 4122 变体位。
+func ThreadIDForSession(session string) string {
+	sum := sha256.Sum256([]byte("thread:" + session))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x50
+	b[8] = (b[8] & 0x3f) | 0x80
+	return formatUUID(b[:])
+}
+
+func formatUUID(b []byte) string {
 	h := hex.EncodeToString(b)
 	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }

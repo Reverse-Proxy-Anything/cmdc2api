@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -23,7 +24,7 @@ import (
 type fakeCC struct {
 	mu         sync.Mutex
 	script     []string
-	status     int // 非 0 时 /alpha/generate 返回该状态码
+	status     int // 非 0 时 /v1/generate 返回该状态码
 	errBody    string
 	inits      int
 	modelsHits int // /provider/v1/models 被真实请求的次数（缓存隔离断言用）
@@ -59,18 +60,18 @@ func newProxy(t *testing.T, f *fakeCC, mutate func(*config.Config)) *httptest.Se
 	t.Cleanup(up.Close)
 
 	cfg := config.Config{
-		Port:         0,
-		Host:         "127.0.0.1",
-		APIBase:      up.URL,
-		StateFile:    filepath.Join(t.TempDir(), "state.json"),
-		ZDR:          false,
-		MaxBodyBytes: 10 << 20,
-		ModelRefresh: time.Minute,
-		IdleStream:   5 * time.Second,
-		IdleBuffer:   5 * time.Second,
-		SessionStrategy:   "prefix",
+		Port:               0,
+		Host:               "127.0.0.1",
+		APIBase:            up.URL,
+		StateFile:          filepath.Join(t.TempDir(), "state.json"),
+		ZDR:                false,
+		MaxBodyBytes:       10 << 20,
+		ModelRefresh:       time.Minute,
+		IdleStream:         5 * time.Second,
+		IdleBuffer:         5 * time.Second,
+		SessionStrategy:    "prefix",
 		AssistantReasoning: false,
-		FakeNodeVersion:   "v22.21.0",
+		FakeNodeVersion:    "v22.21.0",
 	}
 	if mutate != nil {
 		mutate(&cfg)
@@ -86,12 +87,12 @@ func newProxy(t *testing.T, f *fakeCC, mutate func(*config.Config)) *httptest.Se
 // serve 复用 mux 逻辑：直接把假上游做成独立 handler 集合。
 func (f *fakeCC) serve(w http.ResponseWriter, r *http.Request) {
 	switch {
-	case r.URL.Path == "/alpha/fingerprint/record" && r.Method == "POST":
+	case r.URL.Path == "/v1/fingerprint/record" && r.Method == "POST":
 		f.mu.Lock()
 		f.inits++
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusOK)
-	case r.URL.Path == "/alpha/lifecycle-events" && r.Method == "POST":
+	case r.URL.Path == "/v1/lifecycle-events" && r.Method == "POST":
 		w.WriteHeader(http.StatusOK)
 	case r.URL.Path == "/provider/v1/models" && r.Method == "GET":
 		f.mu.Lock()
@@ -105,7 +106,17 @@ func (f *fakeCC) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, _ = w.Write([]byte(`{"data":[{"id":"provider/model-x"}]}`))
-	case r.URL.Path == "/alpha/generate" && r.Method == "POST":
+	case r.URL.Path == "/v1/generate" && r.Method == "POST":
+		// 模拟网关准入（CLI 1.96+）：头不合规直接 403，不进入成功记录路径。
+		if r.Header.Get("User-Agent") != "cli" ||
+			r.Header.Get("x-cli-environment") != "production" ||
+			r.Header.Get("x-cli-surface") != "cli" ||
+			!testVersionAtLeast(r.Header.Get("x-command-code-version"), "1.96.0") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":{"message":"forbidden: CLI admission required"}}`))
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		var parsed map[string]any
 		_ = json.Unmarshal(body, &parsed)
@@ -202,14 +213,37 @@ func TestEndToEnd_StreamHappyPath(t *testing.T) {
 	gen := f.genReqs[0]
 	h := gen.headers
 	checkUpstreamHeaders(t, h)
-	// prefix 会话策略：无显式 session 头时必须带 x-session-id
-	if h.Get("x-session-id") == "" {
-		t.Error("x-session-id missing")
+	// prefix 会话策略：无显式 session 头时必须带合规的 CLI x-session-id
+	if got := h.Get("x-session-id"); !cliSessionRe.MatchString(got) {
+		t.Errorf("x-session-id = %q, want sess_<16hex>", got)
+	}
+	if f.inits != 1 {
+		t.Errorf("fingerprint init requests = %d, want 1 (via /v1/fingerprint/record)", f.inits)
 	}
 
 	params := gen.body["params"].(map[string]any)
-	if sys, ok := params["system"].(string); !ok || !strings.Contains(sys, "weather bot") {
-		t.Errorf("params.system wrong: %v", params["system"])
+	sysParts, ok := params["system"].([]any)
+	if !ok || len(sysParts) == 0 {
+		t.Fatalf("params.system must be a text part array, got %T (%v)", params["system"], params["system"])
+	}
+	firstSys, ok := sysParts[0].(map[string]any)
+	if !ok {
+		t.Fatalf("params.system[0] not object: %T", sysParts[0])
+	}
+	if firstSys["type"] != "text" {
+		t.Errorf("params.system[0].type = %v, want text", firstSys["type"])
+	}
+	if text, _ := firstSys["text"].(string); !strings.Contains(text, "weather bot") {
+		t.Errorf("params.system[0].text = %v, want substring 'weather bot'", firstSys["text"])
+	}
+	if cc, ok := firstSys["cache_control"].(map[string]any); !ok || cc["type"] != "ephemeral" {
+		t.Errorf("params.system[0].cache_control = %v, want {type: ephemeral}", firstSys["cache_control"])
+	}
+	if v, ok := gen.body["skills"]; !ok || v != nil {
+		t.Errorf("top-level skills = %v (present=%v), want null", v, ok)
+	}
+	if tid, _ := gen.body["threadId"].(string); !uuidRe.MatchString(tid) {
+		t.Errorf("threadId = %q, want UUID", tid)
 	}
 	if params["stream"] != true {
 		t.Error("params.stream must be true")
@@ -255,9 +289,17 @@ func TestEndToEnd_SessionAffinity(t *testing.T) {
 	}
 	s1 := f.genReqs[0].headers.Get("x-session-id")
 	s2 := f.genReqs[1].headers.Get("x-session-id")
+	tid1, _ := f.genReqs[0].body["threadId"].(string)
+	tid2, _ := f.genReqs[1].body["threadId"].(string)
 	f.mu.Unlock()
+	if !cliSessionRe.MatchString(s1) {
+		t.Errorf("x-session-id = %q, want sess_<16hex>", s1)
+	}
 	if s1 == "" || s1 != s2 {
 		t.Errorf("same conversation must reuse session: %q vs %q", s1, s2)
+	}
+	if !uuidRe.MatchString(tid1) || tid1 != tid2 {
+		t.Errorf("same conversation must reuse threadId: %q vs %q", tid1, tid2)
 	}
 
 	// 显式 session 头优先
@@ -271,14 +313,33 @@ func TestEndToEnd_SessionAffinity(t *testing.T) {
 	if len(f.genReqs) != 3 {
 		t.Fatalf("generate calls = %d, want 3", len(f.genReqs))
 	}
-	if s3 := f.genReqs[2].headers.Get("x-session-id"); s3 != "explicit-session-42" {
-		t.Errorf("explicit session header must win, got %q", s3)
+	s3 := f.genReqs[2].headers.Get("x-session-id")
+	wantS3 := masq.CLISessionID("explicit-session-42")
+	if s3 != wantS3 {
+		t.Errorf("explicit session header must win, got %q want %q", s3, wantS3)
+	}
+	if s3 == s1 {
+		t.Errorf("explicit session must differ from prefix-derived CLI session: %q", s3)
+	}
+	if !cliSessionRe.MatchString(s3) {
+		t.Errorf("explicit x-session-id = %q, want sess_<16hex>", s3)
+	}
+	tid3, _ := f.genReqs[2].body["threadId"].(string)
+	if want := masq.ThreadIDForSession("explicit-session-42"); tid3 != want {
+		t.Errorf("explicit threadId = %q, want %q", tid3, want)
+	}
+	if tid3 == tid1 {
+		t.Errorf("explicit threadId must differ from prefix-derived: %q", tid3)
 	}
 }
 
 func checkUpstreamHeaders(t *testing.T, h http.Header) {
 	t.Helper()
-	if ua := h.Get("User-Agent"); strings.HasPrefix(ua, "Go-http-client") {
+	ua := h.Get("User-Agent")
+	if ua != "cli" {
+		t.Errorf("User-Agent = %q, want cli", ua)
+	}
+	if strings.HasPrefix(ua, "Go-http-client") {
 		t.Errorf("default Go UA leaked: %q", ua)
 	}
 	if h.Get("Authorization") != "Bearer user_test123" {
@@ -287,8 +348,14 @@ func checkUpstreamHeaders(t *testing.T, h http.Header) {
 	if h.Get("x-cli-environment") != "production" {
 		t.Error("x-cli-environment missing")
 	}
-	if h.Get("x-command-code-version") == "" {
+	if h.Get("x-cli-surface") != "cli" {
+		t.Errorf("x-cli-surface = %q, want cli", h.Get("x-cli-surface"))
+	}
+	version := h.Get("x-command-code-version")
+	if version == "" {
 		t.Error("x-command-code-version missing")
+	} else if !testVersionAtLeast(version, "1.96.0") {
+		t.Errorf("x-command-code-version = %q, want >= 1.96.0", version)
 	}
 	if h.Get("x-co-flag") != "false" || h.Get("x-taste-learning") != "false" {
 		t.Error("x-co-flag/x-taste-learning missing")
@@ -302,6 +369,78 @@ func checkUpstreamHeaders(t *testing.T, h http.Header) {
 }
 
 var traceparentRe = regexp.MustCompile(`^00-[0-9a-f]{32}-[0-9a-f]{16}-01$`)
+var cliSessionRe = regexp.MustCompile(`^sess_[0-9a-f]{16}$`)
+var uuidRe = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// testVersionAtLeast 与 masq 的版本准入判定同口径：解析前三段十进制整数比较。
+func testVersionAtLeast(v, min string) bool {
+	parse := func(s string) ([3]int, bool) {
+		s = strings.TrimPrefix(s, "v")
+		parts := strings.Split(s, ".")
+		if len(parts) < 3 {
+			return [3]int{}, false
+		}
+		var nums [3]int
+		for i := range 3 {
+			if parts[i] == "" {
+				return [3]int{}, false
+			}
+			for _, r := range parts[i] {
+				if r < '0' || r > '9' {
+					return [3]int{}, false
+				}
+			}
+			n, err := strconv.Atoi(parts[i])
+			if err != nil {
+				return [3]int{}, false
+			}
+			nums[i] = n
+		}
+		return nums, true
+	}
+	a, okA := parse(v)
+	b, okB := parse(min)
+	if !okA || !okB {
+		return false
+	}
+	for i := range 3 {
+		if a[i] != b[i] {
+			return a[i] > b[i]
+		}
+	}
+	return true
+}
+
+// envelopeSystemText 从信封 params.system 提取纯文本：接受空串或文本 part 数组
+// （数组时拼接所有 type=="text" 的 text，用 "\n" 连接）。
+func envelopeSystemText(t *testing.T, params map[string]any) string {
+	t.Helper()
+	switch v := params["system"].(type) {
+	case string:
+		return v
+	case []any:
+		var texts []string
+		for _, raw := range v {
+			part, ok := raw.(map[string]any)
+			if !ok {
+				t.Fatalf("params.system part is not an object: %T", raw)
+			}
+			if part["type"] == "text" {
+				text, ok := part["text"].(string)
+				if !ok {
+					t.Fatalf("params.system text part malformed: %v", part)
+				}
+				texts = append(texts, text)
+			}
+		}
+		return strings.Join(texts, "\n")
+	case nil:
+		return ""
+	default:
+		t.Fatalf("params.system unexpected type %T", params["system"])
+		return ""
+	}
+}
 
 func TestEndToEnd_NonStreamAggregation(t *testing.T) {
 	f := newFakeCC(t)
@@ -827,4 +966,3 @@ func TestRouteAliases_E2E(t *testing.T) {
 		t.Fatalf("POST /responses status = %d, want 200", respResponses.StatusCode)
 	}
 }
-

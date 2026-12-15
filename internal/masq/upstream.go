@@ -54,14 +54,14 @@ type Model struct {
 }
 
 func NewUpstream(base string, zdr bool, modelsTTL time.Duration, state *StateStore, ver *CCVersion) *Upstream {
-	// 官方 CLI 依赖 Node.js undici 客户端，默认使用 HTTP/1.1 且不发送 User-Agent。
-	// 此处强制 HTTP/1.1 并置空 User-Agent 以对齐传输层指纹。
+	// 官方 CLI 1.96+ 使用 HTTP/1.1 并发送 User-Agent: cli。
+	// 此处强制 HTTP/1.1 并对齐传输层指纹。
 	transport := &http.Transport{
 		ForceAttemptHTTP2:     false,
-		TLSClientConfig:      &tls.Config{NextProtos: []string{"http/1.1"}},
-		TLSHandshakeTimeout:  15 * time.Second,
+		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}},
+		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 120 * time.Second,
-		MaxIdleConnsPerHost:  4,
+		MaxIdleConnsPerHost:   4,
 	}
 	return &Upstream{
 		base:        strings.TrimRight(base, "/"),
@@ -80,9 +80,10 @@ func (u *Upstream) baseHeaders(apiKey string) http.Header {
 	h := http.Header{}
 	h.Set("Content-Type", "application/json")
 	h.Set("Accept", "*/*")
-	h.Set("User-Agent", "")
+	h.Set("User-Agent", "cli")
 	h.Set("Authorization", "Bearer "+apiKey)
 	h.Set("x-cli-environment", "production")
+	h.Set("x-cli-surface", "cli")
 	h.Set("x-command-code-version", u.versions.Get())
 	return h
 }
@@ -128,8 +129,8 @@ func (u *Upstream) EnsureInitialized(apiKey string) {
 		body []byte
 		what string
 	}{
-		{"/alpha/fingerprint/record", fpBody, "fingerprint"},
-		{"/alpha/lifecycle-events", lcBody, "lifecycle"},
+		{"/v1/fingerprint/record", fpBody, "fingerprint"},
+		{"/v1/lifecycle-events", lcBody, "lifecycle"},
 	} {
 		wg.Add(1)
 		go func() {
@@ -159,18 +160,18 @@ func (u *Upstream) EnsureInitialized(apiKey string) {
 	u.state.ScheduleNextInit(apiKey, time.Now().Add(8*time.Hour+jitter))
 }
 
-// Generate 转发主推理请求到 /alpha/generate。
+// Generate 转发主推理请求到 /v1/generate。
 func (u *Upstream) Generate(ctx context.Context, apiKey, session string, inbound http.Header, body *types.CcRequest) (*http.Response, error) {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return nil, fmt.Errorf("marshal cc request: %w", err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.base+"/alpha/generate", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.base+"/v1/generate", bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	h := u.baseHeaders(apiKey)
-	h.Set("x-session-id", session)
+	h.Set("x-session-id", CLISessionID(session))
 	h.Set("x-co-flag", "false")
 	h.Set("x-taste-learning", "false")
 	h.Set("x-project-slug", FakeProjectSlug(session))
@@ -195,7 +196,7 @@ func (u *Upstream) Models(apiKey string) []Model {
 	if apiKey == "" {
 		return FallbackModels
 	}
-	req, err := http.NewRequest(http.MethodGet, u.base+"/provider/v1/models", nil)
+	req, err := http.NewRequest(http.MethodGet, u.base+"/provider/v1/models?view=client", nil)
 	if err != nil {
 		return FallbackModels
 	}
