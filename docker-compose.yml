@@ -1,6 +1,6 @@
 services:
   cmdc2api:
-    image: ghcr.io/b1anyu/cmdc2api:latest
+    image: ghcr.io/reverse-proxy-anything/cmdc2api:latest
     # 本地构建时改用：
     # build: .
     container_name: cmdc2api

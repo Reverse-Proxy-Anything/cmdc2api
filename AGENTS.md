@@ -45,7 +45,7 @@
    - Codex 工具族（custom/grammar、tool_search、namespace、additional_tools）入站降级为普通 function 工具，`ResponsesToolMapping` 由 respin 产出、respout 按其回程还原 item 形态（`fc_/ctc_/tsc_` id 前缀）；`previous_response_id` 一律 400 拒绝（Codex `store:false` 全量回放，不依赖服务端状态）。
    - tool_use/tool_result 配对修复（`translate/pairing.go` 的 merge→pair→merge）是双入站共享的正确性核心，三条不变式：结果紧邻前条调用、调用被下条结果应答、角色严格交替。
 4. **会话亲和优先级**（`masq/session.go` 的 `ResolveSession` + `translate.PrefixCacheKey`）：
-   - 优先级 1：显式 Session Header（`x-session-id` / `x-claude-code-session-id` / `session_id` ≥ 8 字符）；
+   - 优先级 1：显式 Session Header（`x-session-id` / `x-claude-code-session-id` / `CommandCode-Session-Id` / `session_id` ≥ 8 字符）；
    - 优先级 2：客户端显式声明的 `prompt_cache_key`（OpenAI Chat/Responses 字段，长度 ≥ 8 才采用）——它是客户端对「这条对话属于哪个缓存前缀」的显式声明，比我们派生的哈希更权威；依据参照 `proxy.mjs:204-210`（把该字段作为 x-session-id 候选之一）。⚠️ **按 §八 分域判据此处是 A−**（会话亲和怎么取键是工程选择，不是伪装常量、也不是信封字段形状）：它支撑「采用」这一方向的合理性，但不构成「必须这么取」的 A 级依据；该优先级的最终依据是用户亲批（`fix-plan.md` §6.0/B 组）；
    - 优先级 3：前缀哈希派生（`CC_SESSION_STRATEGY=prefix`，默认）：`sha256(system + tools + 首条用户消息)`，同对话跨轮稳定；
    - 优先级 4：Per-Key 轮换（`CC_SESSION_STRATEGY=key`，原版 12h + 1h 抖动轮换）。
@@ -128,7 +128,8 @@ total_tokens = input_tokens + output_tokens
 4. **两条新端点如何拿到断点**：OpenAI Chat 与 Responses 协议**没有 `cache_control` 字段**，因此入站归一化层在 `types.Request` 上置 `SynthesizeTailCacheMarker`，信封构造据此在末尾合成断点——否则这两个端点永远没有 part 级断点，只剩会话亲和一条缓存路径。**Anthropic 一等公民路径不置该标志**（它本就能表达 part 级标记），故其现有行为不变。
 5. **断点可观测性**：
    - 透传日志：`info: ... marker(s) present in envelope`
-   - 合成日志：`WARN: no part-level cache_control present in the envelope; synthesized ...`（文案成因中立，覆盖「system/tools 标记折算」与「协议本无该字段」两种情形）
+   - 协议无标记自动合成（OpenAI Chat / Responses）：`info: synthesized a breakpoint ...`（属正常设计行为，不以 WARN 刷屏）
+   - system/tools 标记折算合成：`WARN: no part-level cache_control present in the envelope; synthesized ...`
 6. **⚠️ 未决的设计问题（勿当既定结论用）**：
    - 断点**位置**的正当性存疑（本项目用「信封末尾」；参照 `proxy.mjs:472-476` 用「首条 user 消息的最后一个 text part」——⚠️ **按 §八 分域判据「该往哪放」属 A−**，故不得据此单方面改位置），且第 1 条所述的驱动理由已被证伪。留待**缓存专项轮次**研究。
    - 按本节的字面口径，`respect` 模式下「无任何标记时也应合成」——但 Anthropic 入站目前只在 `sysCC||toolsCC` 时合成。该口径差**尚未裁决**，勿擅自改动 Anthropic 路径行为。

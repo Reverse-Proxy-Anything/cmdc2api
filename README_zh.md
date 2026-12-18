@@ -53,7 +53,7 @@ Downstream Clients
 支持 `linux/amd64` 与 `linux/arm64` 双架构：
 
 ```bash
-docker compose up -d   # 使用 ghcr.io/b1anyu/cmdc2api:latest
+docker compose up -d   # 使用 ghcr.io/reverse-proxy-anything/cmdc2api:latest
 ```
 
 或直接运行容器：
@@ -63,8 +63,8 @@ docker run -d \
   --name cmdc2api \
   -p 8050:8050 \
   -e HOST=0.0.0.0 \
-  -v $(pwd)/data:/app/data \
-  ghcr.io/b1anyu/cmdc2api:latest
+  -v $(pwd)/data:/data \
+  ghcr.io/reverse-proxy-anything/cmdc2api:latest
 ```
 
 ### 方式二：本地源码编译

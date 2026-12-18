@@ -373,6 +373,9 @@ func TestBuildCcRequest_MaxTokensClampWarned(t *testing.T) {
 	if !strings.Contains(w, "earlier than the client asked for") {
 		t.Errorf("warn must state the consequence, got %q", w)
 	}
+	if strings.Contains(w, "reference/") || strings.Contains(w, "proxy.mjs") {
+		t.Errorf("runtime warn must not leak internal reference paths, got %q", w)
+	}
 	// 未超过上限时不产生该 warn
 	ok := parseReq(t, `{"max_tokens": 5000, "messages": [{"role":"user","content":"hi"}]}`)
 	_, okWarns := BuildCcRequest(ok, testOpts())

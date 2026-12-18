@@ -115,7 +115,8 @@ func BuildCcRequest(req *types.Request, opts BuildOpts) (*types.CcRequest, []str
 	//      types.Request.SynthesizeTailCacheMarker 的说明。
 	// synthesizeCacheMarker 内部若发现信封里已有任一 part 级标记则直接返回，
 	// 故 ①③ 都不会覆写客户端标记。
-	synthesizeCacheMarker(ccMsgs, sysCC || toolsCC || replaceMarkers || req.SynthesizeTailCacheMarker, replaceMarkers, &warns)
+	protocolOnly := req.SynthesizeTailCacheMarker && !sysCC && !toolsCC
+	synthesizeCacheMarker(ccMsgs, sysCC || toolsCC || replaceMarkers || req.SynthesizeTailCacheMarker, replaceMarkers, protocolOnly, &warns)
 
 	model := req.Model
 	if model == "" {
@@ -126,10 +127,9 @@ func BuildCcRequest(req *types.Request, opts BuildOpts) (*types.CcRequest, []str
 		maxTokens = 64000
 	}
 	if maxTokens > 200000 {
-		// 上限保留（不提高、不改为纯透传）：钳制静默发生会让客户端以为请求的
-		// max_tokens 生效，故必须留痕，附请求值与钳制后的值。
+		// 钳制静默发生会让客户端以为请求的 max_tokens 生效，故留痕附请求值与钳制值。
 		warns = append(warns, fmt.Sprintf(
-			"max_tokens %d exceeds the 200000 ceiling of the cmdc envelope and was clamped to 200000; the model will stop earlier than the client asked for. (The ceiling mirrors the reference client: reference/commandcode-proxy/proxy.mjs:500 Math.min(max_tokens || 64000, 200000); it has no upstream error receipt, so treat a hit here as a signal worth reporting.)",
+			"max_tokens %d exceeds the 200000 ceiling and was clamped to 200000; the model will stop earlier than the client asked for",
 			req.MaxTokens))
 		maxTokens = 200000
 	}
@@ -654,7 +654,7 @@ func thinkingEffort(raw json.RawMessage) string {
 // synthesizeCacheMarker 当入站请求未包含内容级断点（或需要折算 system/tools 标记）时，在信封末尾合成缓存断点：
 // 从整条对话末尾向前回扫找到最后一个 text part 并附加 {type: "ephemeral"}。
 // 必须从信封整体末尾向前回扫（而非仅回溯 user 消息），以确保 Agent 多轮工具调用（role: "tool"）场景下断点能随对话历史前进。
-func synthesizeCacheMarker(msgs []types.CcMessage, need, force bool, warns *[]string) {
+func synthesizeCacheMarker(msgs []types.CcMessage, need, force, protocolOnly bool, warns *[]string) {
 	if !need {
 		return
 	}
@@ -670,12 +670,17 @@ func synthesizeCacheMarker(msgs []types.CcMessage, need, force bool, warns *[]st
 			if msgs[i].Content[j].Type == "text" {
 				msgs[i].Content[j].CacheControl = &types.CacheControl{Type: "ephemeral"}
 				if !force {
-					*warns = append(*warns,
-						"no part-level cache_control present in the envelope; synthesized a breakpoint on the tail's last text part. The inbound request carried no usable part-level marker, which happens when either (a) it declared cache_control only on system/tools and the cmdc envelope has no field to carry those, or (b) its protocol has no cache_control field at all (OpenAI Chat/Responses).")
+					if protocolOnly {
+						*warns = append(*warns,
+							"info: no part-level cache_control present in the envelope; synthesized a breakpoint on the tail's last text part (inbound protocol has no cache_control field)")
+					} else {
+						*warns = append(*warns,
+							"no part-level cache_control present in the envelope; synthesized a breakpoint on the tail's last text part (system/tools markers cannot be carried directly)")
+					}
 				}
 				return
 			}
 		}
 	}
-	*warns = append(*warns, "no text part in the envelope can carry a cache breakpoint, so none was synthesized. The inbound request carried no usable part-level marker — either it declared cache_control only on system/tools, which the cmdc envelope has no field to carry, or its protocol has no cache_control field at all (OpenAI Chat/Responses) — and the envelope's tail has no text part to attach one to. This request goes upstream with no part-level breakpoint; only session affinity can still reach the cache.")
+	*warns = append(*warns, "no text part in the envelope can carry a cache breakpoint, so none was synthesized; this request goes upstream with no part-level breakpoint (only session affinity can still reach the cache)")
 }

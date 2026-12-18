@@ -12,7 +12,7 @@ import (
 )
 
 // 会话策略：
-// 1. 客户端显式传入的 session 头优先（x-session-id / x-claude-code-session-id / session_id，长度 ≥ 8 字符）；
+// 1. 客户端显式传入的 session 头优先（x-session-id / x-claude-code-session-id / commandcode-session-id / session_id，长度 ≥ 8 字符）；
 // 2. prefix 策略（默认）：从请求可缓存前缀哈希派生稳定会话 ID，使同一对话跨轮次稳定复用会话以最大化命中 Prompt Cache；
 // 3. key 策略：按 API Key 隔离，按 12h + 1h 抖动周期轮换。
 const (
@@ -37,7 +37,7 @@ func NewSessionStore(strategy string) *SessionStore {
 
 // ResolveSession 决定本次请求使用的 x-session-id。
 func (s *SessionStore) ResolveSession(h http.Header, apiKey, prefixKey string) string {
-	for _, name := range []string{"x-session-id", "x-claude-code-session-id", "session_id"} {
+	for _, name := range []string{"x-session-id", "x-claude-code-session-id", "commandcode-session-id", "session_id"} {
 		if v := h.Get(name); len(v) >= 8 {
 			return v
 		}

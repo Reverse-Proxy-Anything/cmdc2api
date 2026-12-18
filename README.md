@@ -53,7 +53,7 @@ Downstream Clients
 Pre-built multi-arch images (`linux/amd64` and `linux/arm64`):
 
 ```bash
-docker compose up -d   # ghcr.io/b1anyu/cmdc2api:latest
+docker compose up -d   # ghcr.io/reverse-proxy-anything/cmdc2api:latest
 ```
 
 Or run directly with Docker:
@@ -63,8 +63,8 @@ docker run -d \
   --name cmdc2api \
   -p 8050:8050 \
   -e HOST=0.0.0.0 \
-  -v $(pwd)/data:/app/data \
-  ghcr.io/b1anyu/cmdc2api:latest
+  -v $(pwd)/data:/data \
+  ghcr.io/reverse-proxy-anything/cmdc2api:latest
 ```
 
 ### Method 2: Build from Source

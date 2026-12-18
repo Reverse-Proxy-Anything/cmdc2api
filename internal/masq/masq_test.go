@@ -118,6 +118,11 @@ func TestSessionStore_HeaderPriority(t *testing.T) {
 	if got := s.ResolveSession(h, "user_k", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"); got != "my-custom-session-1" {
 		t.Errorf("explicit session header must win, got %q", got)
 	}
+	hCC := http.Header{}
+	hCC.Set("CommandCode-Session-Id", "cc-explicit-session-01")
+	if got := s.ResolveSession(hCC, "user_k", "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"); got != "cc-explicit-session-01" {
+		t.Errorf("CommandCode-Session-Id header must win over prefix, got %q", got)
+	}
 	h2 := http.Header{}
 	h2.Set("X-Claude-Code-Session-Id", "cc-session-12345")
 	if got := s.ResolveSession(h2, "user_k", ""); got != "cc-session-12345" {
