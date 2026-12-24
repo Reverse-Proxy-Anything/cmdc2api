@@ -67,7 +67,7 @@ const missingAPIKeyMessage = "Missing API key. Send a cmdc key (user_ prefix) in
 
 // getAPIKey 从 Authorization: Bearer 或 x-api-key 提取客户端 key，原样透传上游。
 //
-// 不在代码里限制前缀：代理本身不校验 key 的合法性（见 AGENTS.md §三.1），
+// 不在代码里限制前缀：代理本身不校验 key 的合法性（见 docs/protocol.md §一），
 // 上游未来也可能改用别的 key 形态（如 sk- 开头），此处按前缀过滤只会把
 // 「格式不对」误报成「没发 key」。
 func getAPIKey(h http.Header) string {
@@ -87,26 +87,158 @@ func writeMissingAPIKey(w http.ResponseWriter, ew ErrorWriter) {
 
 // ---------- 上游空闲超时 ----------
 
-// idleReader 包装上游响应体：超时未收到新数据时主动断开连接，唤醒阻塞的 Read 并返回 ErrIdleTimeout（流式默认 30s / 非流式默认 90s）。
+// idleReader 包装上游响应体：超时未收到新数据时主动断开连接，唤醒阻塞的 Read 并返回 ErrIdleTimeout
+// （流式首字节默认 20s / 流式内容开始后默认 60s / 非流式默认 90s）。
+// 支持流中途通过 SetIdle 动态切换阈值，以及通过 SetHalfWarn 注册半程空闲软告警（仅记录日志，绝不中断流）。
 var ErrIdleTimeout = errors.New("upstream idle timeout")
 
 type idleReader struct {
-	rc       io.ReadCloser
-	idle     time.Duration
-	mu       sync.Mutex
-	timer    *time.Timer
-	timedOut bool
+	rc        io.ReadCloser
+	mu        sync.Mutex
+	idle      time.Duration
+	timer     *time.Timer
+	warnTmr   *time.Timer
+	halfWarn  func(half, idle time.Duration)
+	gen       uint64    // 每次重新布防/关闭递增，屏蔽旧 timer 的迟到回调
+	waitStart time.Time // 当前静默等待起点
+	inRead    bool      // 当前是否处于阻塞的 rc.Read 中
+	warned    bool      // 当前静默等待内是否已触发过半程软告警
+	timedOut  bool
+	closed    bool
+	rcClosed  bool
 }
 
 func newIdleReader(rc io.ReadCloser, idle time.Duration) *idleReader {
-	ir := &idleReader{rc: rc, idle: idle}
-	ir.timer = time.AfterFunc(idle, func() {
-		ir.mu.Lock()
-		defer ir.mu.Unlock()
-		ir.timedOut = true
-		_ = ir.rc.Close()
-	})
+	ir := &idleReader{rc: rc, idle: idle, waitStart: time.Now()}
+	ir.mu.Lock()
+	ir.armLocked(idle, idle/2, idle/2, idle)
+	ir.mu.Unlock()
 	return ir
+}
+
+// SetHalfWarn 注册半程空闲软告警回调：每次静默等待达到当前阈值一半时最多触发一次，
+// 仅用于观测告警，绝不关闭或中断流。传 nil 禁用。
+func (ir *idleReader) SetHalfWarn(fn func(half, idle time.Duration)) {
+	ir.mu.Lock()
+	defer ir.mu.Unlock()
+	ir.halfWarn = fn
+	if ir.warnTmr != nil {
+		ir.warnTmr.Stop()
+		ir.warnTmr = nil
+	}
+	if fn == nil || ir.closed || ir.timedOut || ir.warned || ir.idle <= 0 {
+		return
+	}
+	half := ir.idle / 2
+	if half <= 0 {
+		return
+	}
+	delay := half - time.Since(ir.waitStart)
+	if delay <= 0 {
+		delay = time.Nanosecond
+	}
+	ir.armWarnLocked(ir.gen, delay, half, ir.idle)
+}
+
+// SetIdle 流中途动态切换空闲阈值，同时保持活跃 Read 的超时保护不断档。
+// 非正值、已关闭或已超时时忽略。
+func (ir *idleReader) SetIdle(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	ir.mu.Lock()
+	if ir.closed || ir.timedOut {
+		ir.mu.Unlock()
+		return
+	}
+	ir.idle = d
+	if !ir.inRead {
+		ir.waitStart = time.Now()
+		ir.warned = false
+		ir.armLocked(d, d/2, d/2, d)
+		ir.mu.Unlock()
+		return
+	}
+	// Read 正在阻塞中：按已静默时长计算剩余时间，保证无缝切换到新阈值。
+	elapsed := time.Since(ir.waitStart)
+	rem := d - elapsed
+	if rem <= 0 {
+		ir.timedOut = true
+		ir.gen++
+		ir.stopTimersLocked()
+		shouldClose := !ir.rcClosed
+		ir.rcClosed = true
+		ir.mu.Unlock()
+		if shouldClose {
+			_ = ir.rc.Close()
+		}
+		return
+	}
+	half := d / 2
+	var warnDelay time.Duration
+	if !ir.warned && half > 0 {
+		warnDelay = half - elapsed
+		if warnDelay <= 0 {
+			warnDelay = time.Nanosecond
+		}
+	}
+	ir.armLocked(rem, warnDelay, half, d)
+	ir.mu.Unlock()
+}
+
+func (ir *idleReader) stopTimersLocked() {
+	if ir.timer != nil {
+		ir.timer.Stop()
+		ir.timer = nil
+	}
+	if ir.warnTmr != nil {
+		ir.warnTmr.Stop()
+		ir.warnTmr = nil
+	}
+}
+
+// armLocked 重新布防空闲超时与半程软告警计时器；调用方须持有 ir.mu。
+func (ir *idleReader) armLocked(timeoutDelay, warnDelay, half, idle time.Duration) {
+	ir.gen++
+	gen := ir.gen
+	ir.stopTimersLocked()
+	if timeoutDelay > 0 {
+		ir.timer = time.AfterFunc(timeoutDelay, func() {
+			ir.mu.Lock()
+			if ir.closed || ir.timedOut || ir.gen != gen {
+				ir.mu.Unlock()
+				return
+			}
+			ir.timedOut = true
+			ir.stopTimersLocked()
+			shouldClose := !ir.rcClosed
+			ir.rcClosed = true
+			ir.mu.Unlock()
+			if shouldClose {
+				_ = ir.rc.Close()
+			}
+		})
+	}
+	if warnDelay > 0 {
+		ir.armWarnLocked(gen, warnDelay, half, idle)
+	}
+}
+
+func (ir *idleReader) armWarnLocked(gen uint64, warnDelay, half, idle time.Duration) {
+	if ir.halfWarn == nil || warnDelay <= 0 || half <= 0 {
+		return
+	}
+	ir.warnTmr = time.AfterFunc(warnDelay, func() {
+		ir.mu.Lock()
+		if ir.closed || ir.timedOut || ir.gen != gen || ir.warned || ir.halfWarn == nil {
+			ir.mu.Unlock()
+			return
+		}
+		ir.warned = true
+		fn := ir.halfWarn
+		ir.mu.Unlock()
+		fn(half, idle)
+	})
 }
 
 func (ir *idleReader) Read(p []byte) (int, error) {
@@ -115,23 +247,34 @@ func (ir *idleReader) Read(p []byte) (int, error) {
 		ir.mu.Unlock()
 		return 0, ErrIdleTimeout
 	}
-	ir.timer.Reset(ir.idle)
+	if !ir.closed {
+		ir.inRead = true
+		ir.waitStart = time.Now()
+		ir.warned = false
+		ir.armLocked(ir.idle, ir.idle/2, ir.idle/2, ir.idle)
+	}
 	ir.mu.Unlock()
 	n, err := ir.rc.Read(p)
-	if err != nil {
-		ir.mu.Lock()
-		if ir.timedOut {
-			err = ErrIdleTimeout
-		}
-		ir.mu.Unlock()
+	ir.mu.Lock()
+	ir.inRead = false
+	if err != nil && ir.timedOut {
+		err = ErrIdleTimeout
 	}
+	ir.mu.Unlock()
 	return n, err
 }
 
 func (ir *idleReader) Close() error {
 	ir.mu.Lock()
-	ir.timer.Stop()
+	ir.closed = true
+	ir.gen++
+	ir.stopTimersLocked()
+	shouldClose := !ir.rcClosed
+	ir.rcClosed = true
 	ir.mu.Unlock()
+	if !shouldClose {
+		return nil
+	}
 	return ir.rc.Close()
 }
 
@@ -187,7 +330,7 @@ func (s *sseWriter) write(frames [][]byte) {
 
 // ---------- 小工具 ----------
 
-func itoa(n int) string          { return strconv.Itoa(n) }
+func itoa(n int) string { return strconv.Itoa(n) }
 func writeJSON(w io.Writer, v any) error {
 	enc := json.NewEncoder(w)
 	return enc.Encode(v)

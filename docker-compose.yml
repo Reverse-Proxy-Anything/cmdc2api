@@ -11,8 +11,13 @@ services:
       # 容器内必须绑 0.0.0.0（compose 已把宿主侧限制在 loopback）
       HOST: 0.0.0.0
       PORT: "8050"
+      # TZ: Asia/Shanghai             # 二进制已内置 time/tzdata，无需挂载宿主 /usr/share/zoneinfo
       # CMD_ZDR: "1"
       # CC_SESSION_STRATEGY: prefix   # prefix（默认）| key（原版行为）
-      # CC_ASSISTANT_REASONING: "1"   # 实验开关，见 README
+      # CC_ASSISTANT_REASONING: "1"   # 历史思考块回传，默认 1，见 README
+      # CC_IDLE_FIRST_BYTE: 20s       # 流式首字空闲超时（默认 20s）
+      # CC_IDLE_STREAM: 60s           # 流式中间空闲超时（默认 60s，连续超时按会话 ×2 退避至 300s）
+      # CC_IDLE_BUFFER: 90s           # 非流式缓冲空闲超时（默认 90s）
     volumes:
+      # 镜像默认 CC_STATE_FILE=/data/state.json，挂载以持久化设备指纹与节流状态
       - ./data:/data

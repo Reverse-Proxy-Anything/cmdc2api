@@ -866,3 +866,215 @@ func TestBuildCcRequest_1962WireAlignment(t *testing.T) {
 		}
 	})
 }
+
+func TestPrefixCacheKeyIgnoresVolatileBillingHeader(t *testing.T) {
+	t.Run("array form", func(t *testing.T) {
+		turn1 := parseReq(t, `{
+			"system": [
+				{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.257.efd; cc_entrypoint=cli; cch=ef49e;"},
+				{"type": "text", "text": "You are Claude Code."}
+			],
+			"tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {}}}],
+			"messages": [{"role": "user", "content": "fix issue #1"}]
+		}`)
+		turn2 := parseReq(t, `{
+			"system": [
+				{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.257.efd; cc_entrypoint=cli; cch=9a1b2;"},
+				{"type": "text", "text": "You are Claude Code."}
+			],
+			"tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {}}}],
+			"messages": [
+				{"role": "user", "content": "fix issue #1"},
+				{"role": "assistant", "content": "on it"},
+				{"role": "user", "content": "next"}
+			]
+		}`)
+		noHeader := parseReq(t, `{
+			"system": [{"type": "text", "text": "You are Claude Code."}],
+			"tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {}}}],
+			"messages": [{"role": "user", "content": "fix issue #1"}]
+		}`)
+
+		k1, k2, k0 := PrefixCacheKey(turn1), PrefixCacheKey(turn2), PrefixCacheKey(noHeader)
+		if k1 != k2 {
+			t.Errorf("volatile cch in system[0] changed PrefixCacheKey: %s != %s", k1, k2)
+		}
+		if k1 != k0 {
+			t.Errorf("billing header must yield same PrefixCacheKey as headerless request: %s != %s", k1, k0)
+		}
+	})
+
+	t.Run("string form", func(t *testing.T) {
+		turn1 := parseReq(t, `{
+			"system": "x-anthropic-billing-header: cc_version=2.1.257.efd; cc_entrypoint=cli; cch=ef49e;\nYou are Claude Code.",
+			"tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {}}}],
+			"messages": [{"role": "user", "content": "fix issue #1"}]
+		}`)
+		turn2 := parseReq(t, `{
+			"system": "x-anthropic-billing-header: cc_version=2.1.257.efd; cc_entrypoint=cli; cch=77cc1;\nYou are Claude Code.",
+			"tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {}}}],
+			"messages": [{"role": "user", "content": "fix issue #1"}]
+		}`)
+		noHeader := parseReq(t, `{
+			"system": "You are Claude Code.",
+			"tools": [{"name": "bash", "input_schema": {"type": "object", "properties": {}}}],
+			"messages": [{"role": "user", "content": "fix issue #1"}]
+		}`)
+
+		k1, k2, k0 := PrefixCacheKey(turn1), PrefixCacheKey(turn2), PrefixCacheKey(noHeader)
+		if k1 != k2 {
+			t.Errorf("volatile cch in string system changed PrefixCacheKey: %s != %s", k1, k2)
+		}
+		if k1 != k0 {
+			t.Errorf("string billing header must yield same PrefixCacheKey as headerless request: %s != %s", k1, k0)
+		}
+	})
+}
+
+func TestBuildCcRequestStripsBillingHeader(t *testing.T) {
+	t.Run("array form strips billing header silently and keeps subsequent blocks", func(t *testing.T) {
+		req := parseReq(t, `{
+			"max_tokens": 100,
+			"system": [
+				{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.257.efd; cc_entrypoint=cli; cch=ef49e;"},
+				{"type": "text", "text": "You are helpful."},
+				{"type": "text", "text": "Be concise."}
+			],
+			"messages": [{"role": "user", "content": "hi"}]
+		}`)
+		cc, warns := BuildCcRequest(req, testOpts())
+		if got, want := cc.Params.System, "You are helpful.\nBe concise."; got != want {
+			t.Errorf("system = %q, want %q", got, want)
+		}
+		if len(warns) != 0 {
+			t.Errorf("billing header stripping must be silent, got warns: %v", warns)
+		}
+	})
+
+	t.Run("stripped billing header block still preserves system cache_control signal", func(t *testing.T) {
+		req := parseReq(t, `{
+			"max_tokens": 100,
+			"system": [
+				{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.257.efd; cch=ef49e;", "cache_control": {"type": "ephemeral"}},
+				{"type": "text", "text": "You are helpful."}
+			],
+			"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+		}`)
+		cc, _ := BuildCcRequest(req, testOpts())
+		if got, want := cc.Params.System, "You are helpful."; got != want {
+			t.Errorf("system = %q, want %q", got, want)
+		}
+		if m := envelopeTailMarker(cc); m == nil || m.Type != "ephemeral" {
+			t.Errorf("cache_control on stripped system block must still synthesize envelope tail marker, got %+v", m)
+		}
+	})
+
+	t.Run("string form drops billing header lines and preserves rest verbatim", func(t *testing.T) {
+		cases := []struct {
+			name string
+			in   string
+			want string
+		}{
+			{
+				name: "leading line with indented body and blank lines",
+				in:   "x-anthropic-billing-header: cc_version=2.1.257.efd; cc_entrypoint=cli; cch=ef49e;\n  You are helpful.\n\nBe concise.\n",
+				want: "  You are helpful.\n\nBe concise.\n",
+			},
+			{
+				name: "multiple leading headers",
+				in:   "x-anthropic-billing-header: cch=1;\nx-anthropic-billing-header: cch=2;\nReal system prompt",
+				want: "Real system prompt",
+			},
+			{
+				name: "standalone middle line with CRLF",
+				in:   "Line 1\r\nx-anthropic-billing-header: cch=1;\r\nLine 2",
+				want: "Line 1\r\nLine 2",
+			},
+			{
+				name: "trailing standalone line with CRLF",
+				in:   "Line 1\r\nx-anthropic-billing-header: cch=1;",
+				want: "Line 1",
+			},
+			{
+				name: "non-prefix mention preserved verbatim",
+				in:   "Never emit x-anthropic-billing-header: in replies.",
+				want: "Never emit x-anthropic-billing-header: in replies.",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				rawSys, _ := json.Marshal(tc.in)
+				req := &types.Request{
+					MaxTokens: 100,
+					System:    rawSys,
+					Messages:  []types.InboundMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+				}
+				cc, warns := BuildCcRequest(req, testOpts())
+				if cc.Params.System != tc.want {
+					t.Errorf("system = %q, want %q", cc.Params.System, tc.want)
+				}
+				if len(warns) != 0 {
+					t.Errorf("billing header stripping must be silent, got warns: %v", warns)
+				}
+			})
+		}
+	})
+
+	t.Run("case-insensitive and trimmed matching", func(t *testing.T) {
+		arrReq := parseReq(t, `{
+			"max_tokens": 100,
+			"system": [
+				{"type": "text", "text": "  X-Anthropic-Billing-Header: cc_version=2.1; cch=abc;  "},
+				{"type": "text", "text": "X-ANTHROPIC-BILLING-HEADER: cch=def;"},
+				{"type": "text", "text": "Keep me."}
+			],
+			"messages": [{"role": "user", "content": "hi"}]
+		}`)
+		cc, _ := BuildCcRequest(arrReq, testOpts())
+		if got, want := cc.Params.System, "Keep me."; got != want {
+			t.Errorf("array case-insensitive system = %q, want %q", got, want)
+		}
+
+		strReq := parseReq(t, `{
+			"max_tokens": 100,
+			"system": "\t X-Anthropic-Billing-Header: cc_version=2.1; cch=abc; \nKeep me.",
+			"messages": [{"role": "user", "content": "hi"}]
+		}`)
+		cc2, _ := BuildCcRequest(strReq, testOpts())
+		if got, want := cc2.Params.System, "Keep me."; got != want {
+			t.Errorf("string case-insensitive system = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("only billing header yields empty Params.System", func(t *testing.T) {
+		inputs := []json.RawMessage{
+			json.RawMessage(`[{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.257.efd; cch=ef49e;"}]`),
+			json.RawMessage(`"x-anthropic-billing-header: cc_version=2.1.257.efd; cch=ef49e;"`),
+			json.RawMessage(`"x-anthropic-billing-header: cc_version=2.1.257.efd; cch=ef49e;\r\n"`),
+		}
+		for i, sysRaw := range inputs {
+			req := &types.Request{
+				MaxTokens: 100,
+				System:    sysRaw,
+				Messages:  []types.InboundMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+			}
+			cc, warns := BuildCcRequest(req, testOpts())
+			if cc.Params.System != "" {
+				t.Errorf("case %d: system = %q, want empty", i, cc.Params.System)
+			}
+			if len(warns) != 0 {
+				t.Errorf("case %d: unexpected warns: %v", i, warns)
+			}
+			b, err := json.Marshal(cc)
+			if err != nil {
+				t.Fatalf("case %d: marshal: %v", i, err)
+			}
+			var raw map[string]any
+			_ = json.Unmarshal(b, &raw)
+			params := raw["params"].(map[string]any)
+			if _, exists := params["system"]; exists {
+				t.Errorf("case %d: params.system must be omitted when empty, got %#v", i, params["system"])
+			}
+		}
+	})
+}

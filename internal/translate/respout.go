@@ -54,7 +54,7 @@ const (
 // 但 BuildCcRequest（三条入站共用）只转发 temperature，top_p 从未到达上游——
 // 回显一个从未生效的参数等于向客户端谎报「已生效」，而谎报正是这里真正的缺陷。
 // 因此按 2026-09-21 拍板：静默丢弃，且**不留痕**（top_p 几乎无人使用，
-// 不为它引入 warn；这是「所有丢弃必须留痕」规约的显式例外，见 AGENTS.md §三.6 丢弃清单）。
+// 不为它引入 warn；这是「所有丢弃必须留痕」规约的显式例外，见 docs/protocol.md §五 丢弃清单）。
 type ResponsesEcho struct {
 	Instructions      string
 	Tools             []types.ResponsesTool

@@ -3,6 +3,7 @@
 package server
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -14,27 +15,72 @@ import (
 	"github.com/B1anYu/cmdc2api/internal/masq"
 )
 
-// timeoutReduceContextThreshold 连续超时达到该阈值后，返回包含缩减上下文提示的错误消息（通常为会话上下文过长引发）。
-const timeoutReduceContextThreshold = 3
+const (
+	// timeoutMaxCap 单会话阶梯放大后的空闲超时封顶值（用户显式配置高于该值时不缩水）。
+	timeoutMaxCap = 300 * time.Second
+	// timeoutTTL 单会话超时放大状态的懒过期时长。
+	timeoutTTL = 30 * time.Minute
+	// timeoutReduceContextThreshold 连续超时达到该阈值后，返回包含缩减上下文提示的错误消息（通常为会话上下文过长引发）。
+	timeoutReduceContextThreshold = 3
+	// timeoutMaxMult 单会话放大倍率上限，防止连续超时导致整型溢出。
+	timeoutMaxMult = 1 << 10
+)
+
+const validEndpointsHint = "POST /v1/messages, POST /v1/chat/completions, POST /v1/responses, GET /v1/models, GET /health"
+
+type timeoutState struct {
+	mult       int
+	consec     int
+	lastFailAt time.Time
+}
 
 type Server struct {
 	cfg      config.Config
 	upstream *masq.Upstream
 	sessions *masq.SessionStore
 
-	tmu    sync.Mutex
-	consec int // 连续超时计数（全局，任意成功请求重置）
+	tmu             sync.Mutex
+	sessionTimeouts map[string]*timeoutState // 按 session 隔离的连续超时计数与倍率放大状态
+	now             func() time.Time         // 可注入时钟（测试 TTL 过期用），nil 时用 time.Now
 }
 
 func New(cfg config.Config, state *masq.StateStore, ver *masq.CCVersion) *Server {
+	// 兜底非正超时配置：调用方（如旧测试）仅配置 IdleStream 而未显式填 IdleFirstByte 时，
+	// 继承 IdleStream 避免 0 时长导致瞬时超时。
+	if cfg.IdleFirstByte <= 0 {
+		if cfg.IdleStream > 0 {
+			cfg.IdleFirstByte = cfg.IdleStream
+		} else {
+			cfg.IdleFirstByte = 20 * time.Second
+		}
+	}
+	if cfg.IdleStream <= 0 {
+		cfg.IdleStream = 60 * time.Second
+	}
+	if cfg.IdleBuffer <= 0 {
+		cfg.IdleBuffer = 90 * time.Second
+	}
 	return &Server{
-		cfg:      cfg,
-		upstream: masq.NewUpstream(cfg.APIBase, cfg.ZDR, cfg.ModelRefresh, state, ver),
-		sessions: masq.NewSessionStore(cfg.SessionStrategy),
+		cfg:             cfg,
+		upstream:        masq.NewUpstream(cfg.APIBase, cfg.ZDR, cfg.ModelRefresh, state, ver),
+		sessions:        masq.NewSessionStore(cfg.SessionStrategy),
+		sessionTimeouts: make(map[string]*timeoutState),
 	}
 }
 
-func (s *Server) CleanupSessions() { s.sessions.Cleanup() }
+func (s *Server) CleanupSessions() {
+	if s.sessions != nil {
+		s.sessions.Cleanup()
+	}
+	s.cleanupTimeouts()
+}
+
+func (s *Server) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
@@ -52,10 +98,40 @@ func (s *Server) Handler() http.Handler {
 
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.HandleFunc("GET /{$}", handleHealth)
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		writePathError(w, r, http.StatusNotFound, "not_found_error", "Not found")
-	})
+	mux.HandleFunc("/", handleFallback)
 	return s.middleware(mux)
+}
+
+// handleFallback 兜底路由：为方法错误（405 + Allow）、重复 /v1/v1/ 前缀（404 专项提示）
+// 与未知路径（404 附合法端点与 Base URL 指引）提供自诊断错误响应，并按路径保留 Anthropic/OpenAI 错误体形状。
+func handleFallback(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	// 1. 已知端点但 HTTP 方法不匹配 → 405 Method Not Allowed + Allow 头
+	switch path {
+	case "/v1/messages", "/messages",
+		"/v1/chat/completions", "/chat/completions",
+		"/v1/responses", "/responses":
+		w.Header().Set("Allow", "POST")
+		writePathError(w, r, http.StatusMethodNotAllowed, "invalid_request_error",
+			fmt.Sprintf("Method %s is not allowed for %s. Use POST instead.", r.Method, path))
+		return
+	case "/v1/models", "/models", "/health", "/":
+		w.Header().Set("Allow", "GET")
+		writePathError(w, r, http.StatusMethodNotAllowed, "invalid_request_error",
+			fmt.Sprintf("Method %s is not allowed for %s. Use GET instead.", r.Method, path))
+		return
+	}
+
+	// 2. 重复 /v1/v1/ 前缀（绝不静默重写，明确提示去掉 Base URL 中的 /v1）
+	if strings.HasPrefix(path, "/v1/v1/") || path == "/v1/v1" {
+		writePathError(w, r, http.StatusNotFound, "not_found_error",
+			fmt.Sprintf("Duplicate /v1 prefix in %q: do not include /v1 in your base URL (e.g. set ANTHROPIC_BASE_URL=http://<host>:<port>). Valid endpoints: %s", path, validEndpointsHint))
+		return
+	}
+
+	// 3. 一般 404（含 GET /v1、拼写错误路径等）：列出合法端点与 Base URL 指引
+	writePathError(w, r, http.StatusNotFound, "not_found_error",
+		fmt.Sprintf("Endpoint %s %s not found. Valid endpoints: %s. Base URL note: no /v1 suffix for Claude Code.", r.Method, path, validEndpointsHint))
 }
 
 func handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -117,24 +193,89 @@ func (s *statusWriter) Flush() {
 	}
 }
 
-// timeoutHint 记录一次超时并返回给客户端的提示消息。
-func (s *Server) timeoutHint() string {
+// scaleTimeout 按给定倍率计算有效超时，封顶 timeoutMaxCap（若用户显式配置的 base 更高则保留 base，不缩水）。
+func scaleTimeout(base time.Duration, mult int) time.Duration {
+	if mult < 1 {
+		mult = 1
+	}
+	capDur := timeoutMaxCap
+	if base > capDur {
+		capDur = base
+	}
+	if mult > 1 && base > capDur/time.Duration(mult) {
+		return capDur
+	}
+	eff := base * time.Duration(mult)
+	if eff > capDur {
+		eff = capDur
+	}
+	return eff
+}
+
+// sessionTimeout 返回指定会话在基准阈值 base 下的有效空闲超时与当前倍率。
+// 超过 timeoutTTL 未续期的状态会懒过期并恢复为 1×。
+func (s *Server) sessionTimeout(session string, base time.Duration) (eff time.Duration, mult int) {
+	now := s.nowTime()
+	mult = 1
+	s.tmu.Lock()
+	if st, ok := s.sessionTimeouts[session]; ok {
+		if now.Sub(st.lastFailAt) > timeoutTTL {
+			delete(s.sessionTimeouts, session)
+		} else if st.mult > 1 {
+			mult = st.mult
+		}
+	}
+	s.tmu.Unlock()
+	return scaleTimeout(base, mult), mult
+}
+
+// recordTimeout 记录该会话的一次空闲超时：懒过期陈旧条目、累加连续超时次数并将下次倍率 ×2（上限 timeoutMaxMult 防溢出）。
+// 仅当该会话自身连续超时达到 timeoutReduceContextThreshold 时返回缩减上下文提示（会话间隔离）。
+func (s *Server) recordTimeout(session string) string {
+	now := s.nowTime()
 	s.tmu.Lock()
 	defer s.tmu.Unlock()
-	s.consec++
-	if s.consec >= timeoutReduceContextThreshold {
+	if s.sessionTimeouts == nil {
+		s.sessionTimeouts = make(map[string]*timeoutState)
+	}
+	st, ok := s.sessionTimeouts[session]
+	if !ok || now.Sub(st.lastFailAt) > timeoutTTL {
+		st = &timeoutState{mult: 1}
+		s.sessionTimeouts[session] = st
+	}
+	st.consec++
+	if st.mult < timeoutMaxMult {
+		st.mult *= 2
+		if st.mult > timeoutMaxMult {
+			st.mult = timeoutMaxMult
+		}
+	}
+	st.lastFailAt = now
+	if st.consec >= timeoutReduceContextThreshold {
 		return "Response timeout - try reducing context length (summarize earlier messages)"
 	}
 	return "Response timeout - request timed out"
 }
 
-func (s *Server) resetTimeouts() {
+// resetTimeouts 在会话成功完成响应后清除其超时放大状态。
+func (s *Server) resetTimeouts(session string) {
 	s.tmu.Lock()
 	defer s.tmu.Unlock()
-	s.consec = 0
+	delete(s.sessionTimeouts, session)
 }
 
-// writePathError 按请求路径选择错误出口形状，供中间件与兜底 404 这类拿不到 handler 上下文
+func (s *Server) cleanupTimeouts() {
+	now := s.nowTime()
+	s.tmu.Lock()
+	defer s.tmu.Unlock()
+	for k, st := range s.sessionTimeouts {
+		if now.Sub(st.lastFailAt) > timeoutTTL {
+			delete(s.sessionTimeouts, k)
+		}
+	}
+}
+
+// writePathError 按请求路径选择错误出口形状，供中间件与兜底 404/405 这类拿不到 handler 上下文
 // （或端点根本不存在）的出口使用：OpenAI 端点出 OpenAI 形状，其余（含 /v1/models）保持
 // Anthropic 形状。「端点用什么协议，错误就用什么形状」在管线之外也必须成立，
 // 否则客户端 SDK 会在这些路径上解析失败。
@@ -147,9 +288,12 @@ func writePathError(w http.ResponseWriter, r *http.Request, status int, errType,
 }
 
 // isOpenAIErrorPath 判断路径是否属于 OpenAI 形状端点。
-// 前缀匹配而非等值匹配：带上尾部子路径（如 /v1/chat/completions/xxx 或 /chat/completions/xxx）仍按该协议出口。
+// 剥离重复的 /v1/ 前缀后做前缀匹配：/v1/v1/chat/completions、/v1/v1/responses 以及带尾部子路径均按 OpenAI 协议出口。
 func isOpenAIErrorPath(path string) bool {
-	p := strings.TrimPrefix(path, "/v1")
+	p := path
+	for strings.HasPrefix(p, "/v1/") {
+		p = strings.TrimPrefix(p, "/v1")
+	}
 	return strings.HasPrefix(p, "/responses") || strings.HasPrefix(p, "/chat/completions")
 }
 

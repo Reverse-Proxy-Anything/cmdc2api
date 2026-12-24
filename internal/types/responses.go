@@ -24,7 +24,7 @@ type ResponsesRequest struct {
 	MaxOutputTokens    int                 `json:"max_output_tokens,omitempty"`
 	Stream             bool                `json:"stream,omitempty"`
 	Temperature        *float64            `json:"temperature,omitempty"`
-	TopP               *float64            `json:"top_p,omitempty"` // 有意静默丢弃：不转发、不回显、不留痕，理由见 AGENTS.md §三.6
+	TopP               *float64            `json:"top_p,omitempty"` // 有意静默丢弃：不转发、不回显、不留痕，理由见 docs/protocol.md §五.2
 	Tools              []ResponsesTool     `json:"tools,omitempty"`
 	ToolChoice         json.RawMessage     `json:"tool_choice,omitempty"` // string | object
 	Reasoning          *ResponsesReasoning `json:"reasoning,omitempty"`
@@ -400,7 +400,7 @@ type ResponsesError struct {
 //
 // top_p 刻意不在回显字段里（键也不出现）：它从未被转发给上游（BuildCcRequest 只转发
 // temperature），回显它等于谎报参数已生效——真缺陷是谎报而非丢弃（见 translate/respout.go
-// 的 ResponsesEcho 注释与 AGENTS.md §三.6 的丢弃清单）。
+// 的 ResponsesEcho 注释与 docs/protocol.md §五 的丢弃清单）。
 type ResponsesResponse struct {
 	ID                string
 	Model             string

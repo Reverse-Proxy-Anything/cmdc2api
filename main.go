@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"github.com/B1anYu/cmdc2api/internal/config"
 	"github.com/B1anYu/cmdc2api/internal/masq"
@@ -50,6 +51,9 @@ func main() {
 			"sessionStrategy", cfg.SessionStrategy,
 			"zdr", cfg.ZDR,
 			"assistantReasoning", cfg.AssistantReasoning,
+			"idleFirstByte", cfg.IdleFirstByte,
+			"idleStream", cfg.IdleStream,
+			"idleBuffer", cfg.IdleBuffer,
 		)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("server error", "error", err)

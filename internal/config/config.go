@@ -9,15 +9,16 @@ import (
 )
 
 type Config struct {
-	Port         int
-	Host         string
-	APIBase      string // cmdc 上游，默认 https://api.commandcode.ai
-	StateFile    string // 指纹/生命周期节流状态持久化路径
-	ZDR          bool   // 附加 x-cmd-zdr: 1 仅走 ZDR 路由
-	MaxBodyBytes int64  // 入站请求体上限，默认 100MB
-	ModelRefresh time.Duration
-	IdleStream   time.Duration // 流式无新数据超时
-	IdleBuffer   time.Duration // 非流式（缓冲聚合）超时
+	Port          int
+	Host          string
+	APIBase       string // cmdc 上游，默认 https://api.commandcode.ai
+	StateFile     string // 指纹/生命周期节流状态持久化路径
+	ZDR           bool   // 附加 x-cmd-zdr: 1 仅走 ZDR 路由
+	MaxBodyBytes  int64  // 入站请求体上限，默认 100MB
+	ModelRefresh  time.Duration
+	IdleFirstByte time.Duration // 流式首字节（实质内容出现前）空闲超时
+	IdleStream    time.Duration // 流式内容开始后无新数据超时
+	IdleBuffer    time.Duration // 非流式（缓冲聚合）超时
 
 	// SessionStrategy 会话亲和策略：
 	//   prefix（默认）— 无显式 session 头时，从 system+tools+首条用户消息
@@ -38,19 +39,20 @@ type Config struct {
 
 func Load() Config {
 	c := Config{
-		Port:              8050,
-		Host:              "127.0.0.1",
-		APIBase:           "https://api.commandcode.ai",
-		StateFile:         "data/state.json",
-		ZDR:               false,
-		MaxBodyBytes:      100 * 1024 * 1024,
-		ModelRefresh:      5 * time.Minute,
-		IdleStream:        30 * time.Second,
-		IdleBuffer:        90 * time.Second,
-		SessionStrategy:   "prefix",
-		CacheMarkers:      "respect",
+		Port:               8050,
+		Host:               "127.0.0.1",
+		APIBase:            "https://api.commandcode.ai",
+		StateFile:          "data/state.json",
+		ZDR:                false,
+		MaxBodyBytes:       100 * 1024 * 1024,
+		ModelRefresh:       5 * time.Minute,
+		IdleFirstByte:      20 * time.Second,
+		IdleStream:         60 * time.Second,
+		IdleBuffer:         90 * time.Second,
+		SessionStrategy:    "prefix",
+		CacheMarkers:       "respect",
 		AssistantReasoning: true,
-		FakeNodeVersion:   "v22.21.0",
+		FakeNodeVersion:    "v22.21.0",
 	}
 	if v := os.Getenv("PORT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -77,6 +79,21 @@ func Load() Config {
 	if v := os.Getenv("CC_MODEL_REFRESH"); v != "" {
 		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			c.ModelRefresh = d
+		}
+	}
+	if v := os.Getenv("CC_IDLE_FIRST_BYTE"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.IdleFirstByte = d
+		}
+	}
+	if v := os.Getenv("CC_IDLE_STREAM"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.IdleStream = d
+		}
+	}
+	if v := os.Getenv("CC_IDLE_BUFFER"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.IdleBuffer = d
 		}
 	}
 	if v := os.Getenv("CC_SESSION_STRATEGY"); v == "key" || v == "prefix" {

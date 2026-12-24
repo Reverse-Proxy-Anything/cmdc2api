@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/B1anYu/cmdc2api/internal/errs"
@@ -118,6 +119,7 @@ type PipelineRequest struct {
 // runPipeline 归一化完成后的共享上游管线：
 // 会话亲和 → 信封构造 → 上游请求 → NDJSON 扫描 → 出站编码/聚合。
 func (s *Server) runPipeline(w http.ResponseWriter, r *http.Request, pr *PipelineRequest) {
+	start := time.Now()
 	areq := pr.Req
 
 	// 会话亲和解析：显式 session 请求头 > 前缀哈希派生（默认） > 按 Key 轮换
@@ -171,19 +173,46 @@ func (s *Server) runPipeline(w http.ResponseWriter, r *http.Request, pr *Pipelin
 		return
 	}
 
-	idle := s.cfg.IdleStream
-	if !pr.Stream {
-		idle = s.cfg.IdleBuffer
-	}
-	upstreamBody := newIdleReader(resp.Body, idle)
-	defer func() { _ = upstreamBody.Close() }()
-
 	tr := translate.NewStreamTranslator(model, messageID)
 	if pr.Stream {
-		s.serveStream(w, r, upstreamBody, tr, pr, cancel, model)
+		s.serveStream(w, r, resp.Body, tr, pr, cancel, model, session, start)
 	} else {
-		s.serveBuffer(w, r, upstreamBody, tr, pr, cancel, model)
+		s.serveBuffer(w, r, resp.Body, tr, pr, cancel, model, session, start)
 	}
+}
+
+// sessionPrefix 返回会话 ID 的前 8 个字符用于日志关联（短串不越界、不切裂 UTF-8）。
+func sessionPrefix(session string) string {
+	if len(session) <= 8 {
+		return session
+	}
+	count := 0
+	for i := range session {
+		if count == 8 {
+			return session[:i]
+		}
+		count++
+	}
+	return session
+}
+
+// logUsage 在响应干净完成且存在有效输出时记录一条结构化 usage 日志，
+// 用于在生产日志中直接观测 token 消耗与缓存命中率（异常/取消/零输出路径绝不调用）。
+func logUsage(model, session string, tr *translate.StreamTranslator, start time.Time) {
+	u := tr.DeltaUsage()
+	cc := 0
+	if u.CacheCreationInputTokens != nil {
+		cc = *u.CacheCreationInputTokens
+	}
+	slog.Info("usage",
+		"model", model,
+		"session", sessionPrefix(session),
+		"in", u.InputTokens,
+		"cr", u.CacheReadInputTokens,
+		"cc", cc,
+		"out", u.OutputTokens,
+		"duration", time.Since(start).Round(time.Millisecond),
+	)
 }
 
 // encodeAll 把一批事件喂给编码器并展开为字节帧。
@@ -203,19 +232,61 @@ func encodeAll(enc EventEncoder, evs []types.StreamEvent) [][]byte {
 // 「何时发 200」沿用以内容为准的既有语义：message_start 级的事件同样缓冲，
 // 只有 StreamTranslator 确认产出实质内容（text/thinking/tool_use）才落头，
 // 使首帧前的超时/错误仍能回退为 JSON 错误响应。
-func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, body io.Reader, tr *translate.StreamTranslator, pr *PipelineRequest, cancel context.CancelFunc, model string) {
+// 空闲超时分两阶段：首字节前用 IdleFirstByte，实质内容出现后自动切换到 IdleStream。
+func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, body io.ReadCloser, tr *translate.StreamTranslator, pr *PipelineRequest, cancel context.CancelFunc, model, session string, start time.Time) {
 	enc, ew := pr.Encoder, pr.Errors
 	sw := &sseWriter{w: w}
 	sw.add(encodeAll(enc, tr.Start())...)
 
-	sc := bufio.NewScanner(body)
+	firstIdle, mult := s.sessionTimeout(session, s.cfg.IdleFirstByte)
+	streamIdle := scaleTimeout(s.cfg.IdleStream, mult)
+
+	var stateMu sync.Mutex
+	phase := "first_byte"
+	effIdle := firstIdle
+	lastEvent := ""
+	switched := false
+
+	upstreamBody := newIdleReader(body, firstIdle)
+	defer func() { _ = upstreamBody.Close() }()
+	upstreamBody.SetHalfWarn(func(half, idle time.Duration) {
+		stateMu.Lock()
+		p, le := phase, lastEvent
+		stateMu.Unlock()
+		slog.Warn("stream idle slow",
+			"phase", p,
+			"halfIdle", half,
+			"idle", idle,
+			"mult", mult,
+			"model", model,
+			"session", sessionPrefix(session),
+			"lastEvent", le,
+		)
+	})
+
+	sc := bufio.NewScanner(upstreamBody)
 	sc.Buffer(make([]byte, 64*1024), scannerMaxLine)
 	for sc.Scan() {
 		sw.add(encodeAll(enc, tr.Feed(sc.Bytes()))...)
+		le := tr.LastEvent()
+		if !switched && tr.ContentStarted() {
+			switched = true
+			stateMu.Lock()
+			phase = "stream"
+			effIdle = streamIdle
+			lastEvent = le
+			stateMu.Unlock()
+			upstreamBody.SetIdle(streamIdle)
+		} else {
+			stateMu.Lock()
+			lastEvent = le
+			stateMu.Unlock()
+		}
 		if tr.ContentStarted() {
 			sw.start()
 		}
 	}
+	_ = upstreamBody.Close()
 
 	if err := sc.Err(); err != nil {
 		switch {
@@ -224,12 +295,23 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, body io.Rea
 			slog.Info("client disconnected mid-stream", "model", model, "lastEvent", tr.LastEvent())
 		case errors.Is(err, ErrIdleTimeout):
 			cancel()
-			hint := s.timeoutHint()
-			slog.Warn("stream idle timeout", "model", model, "lastEvent", tr.LastEvent())
+			hint := s.recordTimeout(session)
+			stateMu.Lock()
+			p, ei := phase, effIdle
+			stateMu.Unlock()
+			slog.Warn("stream idle timeout",
+				"model", model,
+				"session", sessionPrefix(session),
+				"lastEvent", tr.LastEvent(),
+				"phase", p,
+				"idle", ei,
+				"mult", mult,
+			)
 			if !sw.started {
 				ew.Write(w, http.StatusTooManyRequests, "rate_limit_error", hint, 5)
 			} else {
 				sw.add(encodeAll(enc, []types.StreamEvent{types.NewErrorEvent("rate_limit_error", hint)})...)
+				sw.add(enc.Finish()...)
 			}
 		default:
 			cancel()
@@ -266,24 +348,52 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, body io.Rea
 		}
 		return
 	}
-	s.resetTimeouts()
+	s.resetTimeouts(session)
 	sw.start() // 兜底：仅 usage 无内容等极端情形下也要完成 SSE 生命周期
+	logUsage(model, session, tr, start)
 }
 
 // serveBuffer 非流式出站：聚合同一事件序列为完整响应对象。
-func (s *Server) serveBuffer(w http.ResponseWriter, r *http.Request, body io.Reader, tr *translate.StreamTranslator, pr *PipelineRequest, cancel context.CancelFunc, model string) {
+func (s *Server) serveBuffer(w http.ResponseWriter, r *http.Request, body io.ReadCloser, tr *translate.StreamTranslator, pr *PipelineRequest, cancel context.CancelFunc, model, session string, start time.Time) {
 	agg, ew := pr.Aggregator, pr.Errors
 	for _, e := range tr.Start() {
 		agg.Feed(e)
 	}
 
-	sc := bufio.NewScanner(body)
+	bufIdle, mult := s.sessionTimeout(session, s.cfg.IdleBuffer)
+
+	var stateMu sync.Mutex
+	lastEvent := ""
+
+	upstreamBody := newIdleReader(body, bufIdle)
+	defer func() { _ = upstreamBody.Close() }()
+	upstreamBody.SetHalfWarn(func(half, idle time.Duration) {
+		stateMu.Lock()
+		le := lastEvent
+		stateMu.Unlock()
+		slog.Warn("buffer idle slow",
+			"phase", "buffer",
+			"halfIdle", half,
+			"idle", idle,
+			"mult", mult,
+			"model", model,
+			"session", sessionPrefix(session),
+			"lastEvent", le,
+		)
+	})
+
+	sc := bufio.NewScanner(upstreamBody)
 	sc.Buffer(make([]byte, 64*1024), scannerMaxLine)
 	for sc.Scan() {
 		for _, e := range tr.Feed(sc.Bytes()) {
 			agg.Feed(e)
 		}
+		le := tr.LastEvent()
+		stateMu.Lock()
+		lastEvent = le
+		stateMu.Unlock()
 	}
+	_ = upstreamBody.Close()
 
 	if err := sc.Err(); err != nil {
 		switch {
@@ -291,8 +401,15 @@ func (s *Server) serveBuffer(w http.ResponseWriter, r *http.Request, body io.Rea
 			slog.Info("client disconnected while buffering", "model", model, "lastEvent", tr.LastEvent())
 		case errors.Is(err, ErrIdleTimeout):
 			cancel()
-			hint := s.timeoutHint()
-			slog.Warn("buffer idle timeout", "model", model, "lastEvent", tr.LastEvent())
+			hint := s.recordTimeout(session)
+			slog.Warn("buffer idle timeout",
+				"model", model,
+				"session", sessionPrefix(session),
+				"lastEvent", tr.LastEvent(),
+				"phase", "buffer",
+				"idle", bufIdle,
+				"mult", mult,
+			)
 			ew.Write(w, http.StatusTooManyRequests, "rate_limit_error", hint, 5)
 		default:
 			cancel()
@@ -318,10 +435,11 @@ func (s *Server) serveBuffer(w http.ResponseWriter, r *http.Request, body io.Rea
 			"Empty response from upstream (zero output tokens)", 10)
 		return
 	}
-	s.resetTimeouts()
+	s.resetTimeouts(session)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = writeJSON(w, agg.Result())
+	logUsage(model, session, tr, start)
 }
 
 // resolveStreamEventError 解析流内 error/abort 事件的状态码与错误类型：

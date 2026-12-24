@@ -67,19 +67,34 @@ docker run -d \
   ghcr.io/reverse-proxy-anything/cmdc2api:latest
 ```
 
+> - **State persistence**: The official image sets `CC_STATE_FILE=/data/state.json` by default. Mounting `-v $(pwd)/data:/data` persists the device fingerprint and lifecycle throttle state across container restarts.
+> - **Timezone**: Pass `-e TZ=Asia/Shanghai` (or uncomment `TZ` in `docker-compose.yml`) to emit logs in your local timezone. Go's `time/tzdata` is embedded in the binary, so no `/usr/share/zoneinfo` host mount is needed.
+
 ### Method 2: Build from Source
 
 ```bash
-go build -o cmdc2api . && ./cmdc2api
+go build -o cmdc2api .
+./cmdc2api                 # listens on 127.0.0.1:8050 by default (local only)
+HOST=0.0.0.0 ./cmdc2api    # bind all interfaces for remote VPS / LAN access
 ```
 
-The server listens on `127.0.0.1:8050` by default. Authenticate using your cmdc account API Key (`user_xxx`), which is forwarded to the upstream unchanged.
+The server listens on `127.0.0.1:8050` by default. For remote VPS access, run `HOST=0.0.0.0 ./cmdc2api` (and restrict port `8050` via firewall or reverse proxy). Authenticate using your cmdc account API Key (`user_xxx`), which is forwarded to the upstream unchanged.
 
 ---
 
 ## Client Usage Examples
 
-### 1. Anthropic Messages (`/v1/messages`)
+### 1. Claude Code (`/v1/messages`)
+
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8050   # do NOT include /v1
+export ANTHROPIC_AUTH_TOKEN=user_xxx
+claude
+```
+
+> **Important**: Do **not** include `/v1` in `ANTHROPIC_BASE_URL`. Claude Code appends `/v1/messages` automatically — adding `/v1` causes requests to go to `/v1/v1/messages` (`404`).
+
+### 2. Anthropic Messages API (`curl`)
 
 ```bash
 curl http://127.0.0.1:8050/v1/messages \
@@ -93,7 +108,7 @@ curl http://127.0.0.1:8050/v1/messages \
   }'
 ```
 
-### 2. Codex CLI (`/v1/responses`)
+### 3. Codex CLI (`/v1/responses`)
 
 Configure Codex to point to the proxy via environment variable or config file:
 
@@ -110,7 +125,7 @@ base_url = "http://127.0.0.1:8050/v1"
 api_key = "user_xxx"
 ```
 
-### 3. OpenAI Chat Completions (`/v1/chat/completions`)
+### 4. OpenAI Chat Completions (`/v1/chat/completions`)
 
 ```bash
 curl http://127.0.0.1:8050/v1/chat/completions \
@@ -134,7 +149,9 @@ curl http://127.0.0.1:8050/v1/chat/completions \
 | `/v1/models`, `/models` | `GET` | Model list (superset of Anthropic & OpenAI formats; forwarded upstream when authenticated) |
 | `/health`, `/` | `GET` | Health check endpoint |
 
-> **Note on Base URL Compatibility**: All protocol endpoints support both `/v1/*` and non-prefix aliases (e.g. `/chat/completions`). Downstream clients will work seamlessly whether their Base URL is configured as `http://127.0.0.1:8050` or `http://127.0.0.1:8050/v1`.
+> **Note on Base URL Compatibility**: Aliases are **endpoint-level** (`/messages` ↔ `/v1/messages`, `/chat/completions` ↔ `/v1/chat/completions`, `/responses` ↔ `/v1/responses`, `/models` ↔ `/v1/models`). `GET /v1` itself is **not** an endpoint (it returns `404`).
+> - **Claude Code / Anthropic SDKs** append `/v1/messages` automatically — set `ANTHROPIC_BASE_URL=http://127.0.0.1:8050` (**without** `/v1`), otherwise requests hit `/v1/v1/messages` (`404`).
+> - **Codex CLI / OpenAI SDKs** append `/responses` or `/chat/completions` directly, so both `http://127.0.0.1:8050` and `http://127.0.0.1:8050/v1` work.
 
 **Authentication Headers**:
 - Supports `Authorization: Bearer user_xxx` or `x-api-key: user_xxx` headers.
@@ -147,16 +164,32 @@ curl http://127.0.0.1:8050/v1/chat/completions \
 | Variable | Default | Description |
 |---|---|---|
 | `PORT` | `8050` | HTTP listening port |
-| `HOST` | `127.0.0.1` | HTTP listening address (use `0.0.0.0` in container environments) |
+| `HOST` | `127.0.0.1` | HTTP listening address (`0.0.0.0` in containers or for remote VPS access) |
 | `CC_API_BASE` | `https://api.commandcode.ai` | cmdc upstream base API URL |
-| `CC_STATE_FILE` | `data/state.json` | Persistence path for device fingerprint and lifecycle throttle state |
+| `CC_STATE_FILE` | `data/state.json` | Persistence path for device fingerprint and lifecycle throttle state (Docker image sets `/data/state.json`) |
 | `CC_MAX_BODY_MB` | `100` | Inbound request body limit (in MB) |
+| `CC_MODEL_REFRESH` | `5m` | In-memory cache duration for the model list (cached per API key) |
+| `CC_IDLE_FIRST_BYTE` | `20s` | First-byte idle timeout before upstream response starts (Go duration, e.g. `20s`) |
+| `CC_IDLE_STREAM` | `60s` | Mid-stream idle timeout after output starts; escalates ×2 per session up to `300s` on consecutive timeouts (resets on success) |
+| `CC_IDLE_BUFFER` | `90s` | Non-streaming (buffered aggregation) idle timeout; escalates ×2 per session up to `300s` on consecutive timeouts |
 | `CC_SESSION_STRATEGY` | `prefix` | Session strategy: `prefix` (stable per conversation, recommended) / `key` (per-key, 12h+1h rotation) |
 | `CC_CACHE_MARKERS` | `respect` | Cache breakpoint strategy: `respect` (pass client markers through, tail synthesis when absent) / `replace` (strip markers and force tail synthesis for diagnostics) |
 | `CC_ASSISTANT_REASONING` | `1` | Replay historical assistant thinking blocks upstream as `{type: "reasoning"}` (`1` to enable, `0` to disable) |
-| `CC_FAKE_NODE_VERSION` | `v22.21.0` | Node.js version reported in envelope's `environment` field |
+| `CC_FAKE_NODE_VERSION` | `v22.21.0` | Retained for compatibility (no longer written to envelope) |
 | `CMD_ZDR` | `0` | Attach `x-cmd-zdr: 1` header globally (route via ZDR only; overridable per request) |
-| `CC_MODEL_REFRESH` | `5m` | In-memory cache duration for the model list |
+| `TZ` | *(empty / UTC)* | Timezone for structured logs (e.g. `Asia/Shanghai`); `time/tzdata` is embedded in the binary — no `/usr/share/zoneinfo` host mount needed |
+
+---
+
+## Troubleshooting (404 / 405 & Diagnostics)
+
+- **`GET /v1` returns `404`**: Expected behavior — `/v1` is not a standalone endpoint. Use `GET /` or `GET /health` for health checks (both return `200 OK`).
+- **`405 Method Not Allowed`**: Business endpoints require `POST` (`POST /v1/messages`, `POST /v1/chat/completions`, `POST /v1/responses`), while metadata/health routes require `GET` (`GET /v1/models`, `GET /health`, `GET /`). Sending the wrong HTTP method returns `405 Method Not Allowed` with an `Allow` header specifying the required method.
+- **`/v1/v1/...` returns `404`**: Means the client's Base URL already had `/v1` appended while the client also appends `/v1/...` (most commonly `ANTHROPIC_BASE_URL=http://127.0.0.1:8050/v1` with Claude Code, producing `/v1/v1/messages`). Remove `/v1` from `ANTHROPIC_BASE_URL`.
+- **Self-check via `docker logs cmdc2api`**:
+  - Request log lines (`method=... path=... status=... duration=...`) show the exact path and status received from your client.
+  - Usage log lines (`msg=usage model=... session=... in=... cr=... cc=... out=... duration=...`, emitted on clean completion) expose live cache-hit visibility (`cr` cache read tokens vs `in` uncached input tokens).
+- **`GET /v1/models` only confirms the proxy is alive**: When no API key is provided or upstream returns non-200, `GET /v1/models` falls back to the built-in model list and still returns `200 OK`. It does **not** verify API key validity or upstream connectivity — test end-to-end with an actual `POST /v1/messages` (or `/v1/chat/completions`) request.
 
 ---
 

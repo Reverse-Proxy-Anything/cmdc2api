@@ -67,21 +67,36 @@ docker run -d \
   ghcr.io/reverse-proxy-anything/cmdc2api:latest
 ```
 
+> - **状态持久化**：官方镜像默认设置 `CC_STATE_FILE=/data/state.json`，挂载 `-v $(pwd)/data:/data` 可在容器重启或更新后保留设备指纹与生命周期节流状态。
+> - **日志时区**：如需日志按本地时区输出，可附加 `-e TZ=Asia/Shanghai`（或在 `docker-compose.yml` 中取消 `TZ` 注释）。二进制已内置 Go `time/tzdata`，无需挂载宿主机 `/usr/share/zoneinfo`。
+
 ### 方式二：本地源码编译
 
 ```bash
-go build -o cmdc2api . && ./cmdc2api
+go build -o cmdc2api .
+./cmdc2api                 # 默认仅监听 127.0.0.1:8050（本机访问）
+HOST=0.0.0.0 ./cmdc2api    # 远端 VPS / 局域网访问时绑定全部网卡
 ```
 
-服务默认监听 `127.0.0.1:8050`。鉴权直接使用你的 cmdc 账号 API Key（通常为 `user_xxx` 格式），代理将原样透传至上游。
+服务默认监听 `127.0.0.1:8050`。若部署在远端 VPS 上供外部访问，请使用 `HOST=0.0.0.0 ./cmdc2api`（并配合防火墙或反向代理做好访问控制）。鉴权直接使用你的 cmdc 账号 API Key（通常为 `user_xxx` 格式），代理将原样透传至上游。
 
 ---
 
 ## 客户端接入示例
 
-### 1. Anthropic Messages 端点（`/v1/messages`）
+### 1. Claude Code（`/v1/messages`）
 
-适用于 Claude Code 及支持 Anthropic 协议的工具：
+```bash
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8050   # 不要带 /v1 后缀
+export ANTHROPIC_AUTH_TOKEN=user_xxx
+claude
+```
+
+> **注意**：`ANTHROPIC_BASE_URL` **切勿**包含 `/v1`。Claude Code 会自动在 Base URL 后拼接 `/v1/messages`；若多加 `/v1`，请求会发往 `/v1/v1/messages` 并返回 `404`。
+
+### 2. Anthropic Messages 接口（`curl`）
+
+适用于支持 Anthropic 协议的客户端与脚本调用：
 
 ```bash
 curl http://127.0.0.1:8050/v1/messages \
@@ -95,7 +110,7 @@ curl http://127.0.0.1:8050/v1/messages \
   }'
 ```
 
-### 2. Codex CLI（`/v1/responses`）
+### 3. Codex CLI（`/v1/responses`）
 
 配置环境变量将 Codex 指向代理：
 
@@ -112,7 +127,7 @@ base_url = "http://127.0.0.1:8050/v1"
 api_key = "user_xxx"
 ```
 
-### 3. OpenAI Chat Completions 端点（`/v1/chat/completions`）
+### 4. OpenAI Chat Completions 端点（`/v1/chat/completions`）
 
 适用于通用 OpenAI 兼容客户端与各类应用：
 
@@ -138,7 +153,9 @@ curl http://127.0.0.1:8050/v1/chat/completions \
 | `/v1/models`, `/models` | `GET` | 模型列表（Anthropic 与 OpenAI 格式超集；携带 Key 时透传上游，否则回退至内置列表） |
 | `/health`, `/` | `GET` | 健康检查端点 |
 
-> **关于 Base URL 兼容性说明**：所有协议端点均同时挂载 `/v1/*` 与无前缀别名（如 `/chat/completions`），下游客户端无论配置 Base URL 为 `http://127.0.0.1:8050` 还是 `http://127.0.0.1:8050/v1` 均能直接兼容。
+> **关于 Base URL 兼容性说明**：无前缀别名是**端点级别**的（`/messages` ↔ `/v1/messages`、`/chat/completions` ↔ `/v1/chat/completions`、`/responses` ↔ `/v1/responses`、`/models` ↔ `/v1/models`），`GET /v1` 本身**不是**端点（会返回 `404`）。
+> - **Claude Code / Anthropic SDK** 会自动拼接 `/v1/messages`，因此 `ANTHROPIC_BASE_URL` 应配置为 `http://127.0.0.1:8050`（**不要带** `/v1`），否则会请求 `/v1/v1/messages` 返回 `404`。
+> - **Codex CLI / OpenAI SDK** 会直接拼接 `/responses` 或 `/chat/completions`，因此 Base URL 配置为 `http://127.0.0.1:8050` 或 `http://127.0.0.1:8050/v1` 均可正常使用。
 
 **鉴权头**：
 - 支持 `Authorization: Bearer user_xxx` 或 `x-api-key: user_xxx` 请求头。
@@ -151,16 +168,32 @@ curl http://127.0.0.1:8050/v1/chat/completions \
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
 | `PORT` | `8050` | HTTP 监听端口 |
-| `HOST` | `127.0.0.1` | HTTP 监听地址（容器部署时需设置为 `0.0.0.0`） |
+| `HOST` | `127.0.0.1` | HTTP 监听地址（容器部署或远端 VPS 访问时需设置为 `0.0.0.0`） |
 | `CC_API_BASE` | `https://api.commandcode.ai` | cmdc 上游 API 基地址 |
-| `CC_STATE_FILE` | `data/state.json` | 设备指纹与生命周期预请求节流状态的持久化文件路径 |
+| `CC_STATE_FILE` | `data/state.json` | 设备指纹与生命周期预请求节流状态的持久化文件路径（官方 Docker 镜像默认为 `/data/state.json`） |
 | `CC_MAX_BODY_MB` | `100` | 入站请求体大小上限（单位：MB） |
+| `CC_MODEL_REFRESH` | `5m` | 模型列表的内存缓存刷新间隔（按 API Key 分别缓存） |
+| `CC_IDLE_FIRST_BYTE` | `20s` | 流式首字空闲超时：上游开始输出前的静默等待上限（Go duration 格式，如 `20s`） |
+| `CC_IDLE_STREAM` | `60s` | 流式中间空闲超时：首字到达后的静默上限；连续超时按会话 ×2 退避，最高 `300s`（成功后重置） |
+| `CC_IDLE_BUFFER` | `90s` | 非流式（缓冲聚合）空闲超时；连续超时按会话 ×2 退避，最高 `300s` |
 | `CC_SESSION_STRATEGY` | `prefix` | 会话策略：`prefix`（按对话前缀稳定派生，推荐）/ `key`（按 Key 12h+1h 抖动轮换） |
 | `CC_CACHE_MARKERS` | `respect` | 缓存断点策略：`respect`（透传客户端标记，缺失时末尾合成兜底）/ `replace`（剥除客户端标记并强制末尾合成，用于诊断） |
 | `CC_ASSISTANT_REASONING` | `1` | 历史思考块回传策略：将历史 assistant 思考块以 `{type: "reasoning"}` 回传上游（`1` 开启，`0` 禁用） |
-| `CC_FAKE_NODE_VERSION` | `v22.21.0` | 信封 `environment` 字段中上报的伪装 Node.js 版本 |
+| `CC_FAKE_NODE_VERSION` | `v22.21.0` | 保留兼容性（不再写入信封） |
 | `CMD_ZDR` | `0` | 全局附加 `x-cmd-zdr: 1` 请求头（仅走 ZDR 路由，也可在单个请求头中覆盖） |
-| `CC_MODEL_REFRESH` | `5m` | 模型列表的内存缓存刷新间隔 |
+| `TZ` | *(空 / UTC)* | 日志时区（如 `Asia/Shanghai`）；二进制已内置 Go `time/tzdata`，无需挂载宿主机 `/usr/share/zoneinfo` |
+
+---
+
+## 常见排查（404 / 405 与日志自检）
+
+- **`GET /v1` 返回 `404` 属正常现象**：`/v1` 本身不是端点，健康检查请使用 `GET /` 或 `GET /health`（均返回 `200 OK`）。
+- **请求方法错误返回 `405 Method Not Allowed`**：业务接口必须使用 `POST`（`POST /v1/messages`、`POST /v1/chat/completions`、`POST /v1/responses`），模型列表与健康检查必须使用 `GET`（`GET /v1/models`、`GET /health`、`GET /`）；HTTP 方法不匹配时会返回 `405 Method Not Allowed` 并附带 `Allow` 响应头。
+- **`/v1/v1/...` 返回 `404`**：说明客户端的 Base URL 已附加 `/v1`，而客户端本身又会拼接 `/v1/...`（最常见于 Claude Code 配置了 `ANTHROPIC_BASE_URL=http://127.0.0.1:8050/v1` 导致发出 `/v1/v1/messages`）。请移除 `ANTHROPIC_BASE_URL` 末尾的 `/v1`。
+- **使用 `docker logs cmdc2api` 自检**：
+  - 请求日志包含 `method=... path=... status=... duration=...`，可直接核对客户端实际发来的路径与状态码。
+  - 请求正常完成后会输出 `usage` 日志：`model=... session=... in=... cr=... cc=... out=... duration=...`，通过 `cr`（缓存命中读取 tokens）与 `in`（未命中输入 tokens）可直观查看 Prompt Cache 命中情况。
+- **`GET /v1/models` 仅能确认代理进程存活**：未传 API Key 或上游返回非 200 时，`GET /v1/models` 会回退返回内置模型列表且仍响应 `200 OK`，因此它**不能**证明 API Key 有效或上游连通；验证端到端连通性请直接发送 `POST /v1/messages`（或 `/v1/chat/completions`）。
 
 ---
 

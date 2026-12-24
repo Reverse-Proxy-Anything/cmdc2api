@@ -267,15 +267,72 @@ func parseBlocks(raw json.RawMessage) ([]types.Block, error) {
 	return blocks, nil
 }
 
+const volatileBillingHeaderPrefix = "x-anthropic-billing-header:"
+
+// isVolatileBillingHeader 判断文本（或单行）去除首尾空白后是否以客户端易变计费头前缀开头
+// （大小写不敏感，如 Claude Code 逐轮注入的 `x-anthropic-billing-header: cc_version=...; cch=...;`）。
+func isVolatileBillingHeader(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < len(volatileBillingHeaderPrefix) {
+		return false
+	}
+	return strings.EqualFold(trimmed[:len(volatileBillingHeaderPrefix)], volatileBillingHeaderPrefix)
+}
+
+// stripVolatileBillingHeaderLines 静默移除字符串中的易变计费头行，其余文本（含缩进、内部空行与换行风格）
+// 原样保留；返回值第二项表示是否实际剥离了至少一行。
+func stripVolatileBillingHeaderLines(s string) (string, bool) {
+	if s == "" {
+		return "", false
+	}
+	// 快路径：多数 system 不含计费头，先零分配扫描，未命中直接原样返回。
+	found := false
+	for rem := s; ; {
+		line, after, hasNL := strings.Cut(rem, "\n")
+		if isVolatileBillingHeader(line) {
+			found = true
+			break
+		}
+		if !hasNL {
+			break
+		}
+		rem = after
+	}
+	if !found {
+		return s, false
+	}
+
+	lines := strings.Split(s, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if isVolatileBillingHeader(line) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	// 若末尾被剥离的计费头行紧跟在 CRLF 之后，去掉前一行尾部残留的 '\r'。
+	if len(kept) > 0 && isVolatileBillingHeader(lines[len(lines)-1]) {
+		kept[len(kept)-1] = strings.TrimSuffix(kept[len(kept)-1], "\r")
+	}
+	out := strings.Join(kept, "\n")
+	if strings.TrimSpace(out) == "" {
+		return "", true
+	}
+	return out, true
+}
+
 // parseSystem 解析 system 参数（支持 string 或 block 数组），返回拼接后的纯文本及是否包含 cache_control。
 // 由于 cmdc 强制要求 system 为字符串，结构化块上的缓存标记需合并并在末尾文本块合成。
+// 同时静默剥离客户端注入的易变计费头（x-anthropic-billing-header:），避免其随轮变化的哈希
+// 击穿上游 Prompt Cache 与前缀派生会话亲和；即使被剥离块带有 cache_control，仍保留 hasCC。
 func parseSystem(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
 		return "", false
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s, false
+		cleaned, _ := stripVolatileBillingHeaderLines(s)
+		return cleaned, false
 	}
 	var blocks []types.Block
 	if err := json.Unmarshal(raw, &blocks); err != nil {
@@ -288,7 +345,11 @@ func parseSystem(raw json.RawMessage) (string, bool) {
 			hadCC = true
 		}
 		if b.Type == "text" {
-			texts = append(texts, b.Text)
+			cleaned, stripped := stripVolatileBillingHeaderLines(b.Text)
+			if stripped && cleaned == "" {
+				continue
+			}
+			texts = append(texts, cleaned)
 		}
 	}
 	return strings.Join(texts, "\n"), hadCC

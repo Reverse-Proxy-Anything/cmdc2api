@@ -1,8 +1,10 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -67,6 +69,7 @@ func newProxy(t *testing.T, f *fakeCC, mutate func(*config.Config)) *httptest.Se
 		ZDR:                false,
 		MaxBodyBytes:       10 << 20,
 		ModelRefresh:       time.Minute,
+		IdleFirstByte:      5 * time.Second,
 		IdleStream:         5 * time.Second,
 		IdleBuffer:         5 * time.Second,
 		SessionStrategy:    "prefix",
@@ -609,10 +612,228 @@ func TestEndToEnd_NotFoundShapeByPath(t *testing.T) {
 			if !ok || errObj["type"] != "not_found_error" {
 				t.Errorf("error = %v, want {type: not_found_error}", body["error"])
 			}
-			if !tc.openAI && errObj["message"] != "Not found" {
-				t.Errorf("message = %v", errObj["message"])
+			if !tc.openAI {
+				msg, _ := errObj["message"].(string)
+				if !strings.Contains(msg, "POST /v1/messages") || !strings.Contains(msg, "GET /health") {
+					t.Errorf("404 message should list valid endpoints, got %q", msg)
+				}
 			}
 		})
+	}
+}
+
+// TestEndToEnd_SelfDiagnosing404And405 覆盖 Issue #5 的 404/405 自诊断响应：
+//   - 已知端点错用 HTTP 方法 → 405 Method Not Allowed + Allow 头（Anthropic & OpenAI 双协议形状）
+//   - 重复 /v1/v1/ 前缀 → 404 专项提示不要在 Base URL 中包含 /v1（且 /v1/v1/chat/completions、/v1/v1/responses 保留 OpenAI 形状）
+//   - 一般 404（含 GET /v1、拼写错误路径）→ 404 列出合法端点与 Base URL 指引
+//   - OPTIONS 预检不受影响，仍返回 204
+func TestEndToEnd_SelfDiagnosing404And405(t *testing.T) {
+	f := newFakeCC(t)
+	proxy := newProxy(t, f, nil)
+
+	cases := []struct {
+		name       string
+		method     string
+		path       string
+		wantStatus int
+		wantAllow  string
+		wantType   string
+		wantOpenAI bool
+		wantSubs   []string
+	}{
+		{
+			name:       "GET /v1 general 404",
+			method:     http.MethodGet,
+			path:       "/v1",
+			wantStatus: http.StatusNotFound,
+			wantType:   "not_found_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"POST /v1/messages", "POST /v1/chat/completions", "POST /v1/responses", "GET /v1/models", "GET /health", "no /v1"},
+		},
+		{
+			name:       "GET /v1/messages 405 Allow POST",
+			method:     http.MethodGet,
+			path:       "/v1/messages",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "POST",
+			wantType:   "invalid_request_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"GET", "/v1/messages", "POST"},
+		},
+		{
+			name:       "PUT /messages alias 405 Allow POST",
+			method:     http.MethodPut,
+			path:       "/messages",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "POST",
+			wantType:   "invalid_request_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"PUT", "/messages", "POST"},
+		},
+		{
+			name:       "GET /v1/chat/completions 405 OpenAI shape",
+			method:     http.MethodGet,
+			path:       "/v1/chat/completions",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "POST",
+			wantType:   "invalid_request_error",
+			wantOpenAI: true,
+			wantSubs:   []string{"GET", "/v1/chat/completions", "POST"},
+		},
+		{
+			name:       "GET /chat/completions alias 405 OpenAI shape",
+			method:     http.MethodGet,
+			path:       "/chat/completions",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "POST",
+			wantType:   "invalid_request_error",
+			wantOpenAI: true,
+			wantSubs:   []string{"GET", "/chat/completions", "POST"},
+		},
+		{
+			name:       "GET /v1/responses 405 OpenAI shape",
+			method:     http.MethodGet,
+			path:       "/v1/responses",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "POST",
+			wantType:   "invalid_request_error",
+			wantOpenAI: true,
+			wantSubs:   []string{"GET", "/v1/responses", "POST"},
+		},
+		{
+			name:       "DELETE /responses alias 405 OpenAI shape",
+			method:     http.MethodDelete,
+			path:       "/responses",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "POST",
+			wantType:   "invalid_request_error",
+			wantOpenAI: true,
+			wantSubs:   []string{"DELETE", "/responses", "POST"},
+		},
+		{
+			name:       "POST /v1/models 405 Allow GET",
+			method:     http.MethodPost,
+			path:       "/v1/models",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "GET",
+			wantType:   "invalid_request_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"POST", "/v1/models", "GET"},
+		},
+		{
+			name:       "POST /models alias 405 Allow GET",
+			method:     http.MethodPost,
+			path:       "/models",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "GET",
+			wantType:   "invalid_request_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"POST", "/models", "GET"},
+		},
+		{
+			name:       "POST /health 405 Allow GET",
+			method:     http.MethodPost,
+			path:       "/health",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "GET",
+			wantType:   "invalid_request_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"POST", "/health", "GET"},
+		},
+		{
+			name:       "POST / root 405 Allow GET",
+			method:     http.MethodPost,
+			path:       "/",
+			wantStatus: http.StatusMethodNotAllowed,
+			wantAllow:  "GET",
+			wantType:   "invalid_request_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"POST", "/", "GET"},
+		},
+		{
+			name:       "POST /v1/v1/messages duplicate /v1 hint Anthropic shape",
+			method:     http.MethodPost,
+			path:       "/v1/v1/messages",
+			wantStatus: http.StatusNotFound,
+			wantType:   "not_found_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"Duplicate /v1", "do not include /v1 in your base URL", "POST /v1/messages", "GET /health"},
+		},
+		{
+			name:       "POST /v1/v1/chat/completions duplicate /v1 hint OpenAI shape",
+			method:     http.MethodPost,
+			path:       "/v1/v1/chat/completions",
+			wantStatus: http.StatusNotFound,
+			wantType:   "not_found_error",
+			wantOpenAI: true,
+			wantSubs:   []string{"Duplicate /v1", "do not include /v1 in your base URL", "POST /v1/chat/completions"},
+		},
+		{
+			name:       "POST /v1/v1/responses duplicate /v1 hint OpenAI shape",
+			method:     http.MethodPost,
+			path:       "/v1/v1/responses",
+			wantStatus: http.StatusNotFound,
+			wantType:   "not_found_error",
+			wantOpenAI: true,
+			wantSubs:   []string{"Duplicate /v1", "do not include /v1 in your base URL", "POST /v1/responses"},
+		},
+		{
+			name:       "POST /v1/messagess typo 404",
+			method:     http.MethodPost,
+			path:       "/v1/messagess",
+			wantStatus: http.StatusNotFound,
+			wantType:   "not_found_error",
+			wantOpenAI: false,
+			wantSubs:   []string{"/v1/messagess", "POST /v1/messages", "GET /health"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequest(tc.method, proxy.URL+tc.path, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := proxy.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := readAll(t, resp)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("status = %d, want %d\nbody: %s", resp.StatusCode, tc.wantStatus, body)
+			}
+			if tc.wantAllow != "" {
+				if got := resp.Header.Get("Allow"); got != tc.wantAllow {
+					t.Errorf("Allow = %q, want %q", got, tc.wantAllow)
+				}
+			}
+			parsed := decodeJSON(t, body)
+			_, hasTopLevelType := parsed["type"]
+			if hasTopLevelType == tc.wantOpenAI {
+				t.Fatalf("envelope mismatch: body = %v, wantOpenAI = %v", parsed, tc.wantOpenAI)
+			}
+			errObj := mMap(t, parsed, "error")
+			if got := mStr(t, errObj, "type"); got != tc.wantType {
+				t.Errorf("error.type = %q, want %q", got, tc.wantType)
+			}
+			msg := mStr(t, errObj, "message")
+			for _, sub := range tc.wantSubs {
+				if !strings.Contains(msg, sub) {
+					t.Errorf("error.message = %q, missing substring %q", msg, sub)
+				}
+			}
+		})
+	}
+
+	// CORS OPTIONS 预检不被 405 拦截
+	optReq, _ := http.NewRequest(http.MethodOptions, proxy.URL+"/v1/messages", nil)
+	optResp, err := proxy.Client().Do(optReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = optResp.Body.Close()
+	if optResp.StatusCode != http.StatusNoContent {
+		t.Errorf("OPTIONS /v1/messages status = %d, want 204", optResp.StatusCode)
 	}
 }
 
@@ -703,7 +924,7 @@ func postJSONPath(t *testing.T, proxy *httptest.Server, path, body string, heade
 	return resp
 }
 
-// TestGetAPIKey_NoPrefixRestriction 代理不校验 key 的合法性（AGENTS.md §三.1）：
+// TestGetAPIKey_NoPrefixRestriction 代理不校验 key 的合法性（docs/protocol.md §一）：
 // getAPIKey 只做「取 Bearer 之后的 token / 取 x-api-key 原值」的提取，不限制前缀形状。
 func TestGetAPIKey_NoPrefixRestriction(t *testing.T) {
 	cases := []struct {
@@ -977,4 +1198,299 @@ func TestEndToEnd_StreamErrorAndAbort_1962(t *testing.T) {
 			assertAnthropicError(t, decodeJSON(t, body2), tc.wantType, tc.wantMsg)
 		})
 	}
+}
+
+// ---------- Issue #3：按会话隔离的超时放大、300s 封顶、TTL 过期与防溢出 ----------
+
+func TestSessionTimeouts_Unit(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	s := &Server{
+		sessionTimeouts: make(map[string]*timeoutState),
+		now:             func() time.Time { return now },
+	}
+
+	// 1. 初始倍率 1×
+	eff, mult := s.sessionTimeout("sess-a", 20*time.Second)
+	if eff != 20*time.Second || mult != 1 {
+		t.Fatalf("initial = (%v, %d), want (20s, 1)", eff, mult)
+	}
+
+	// 2. 连续超时倍率 ×2 递增：1 -> 2 -> 4 -> 8 -> 16，封顶 300s
+	wantEff := []time.Duration{40 * time.Second, 80 * time.Second, 160 * time.Second, 300 * time.Second, 300 * time.Second}
+	wantMult := []int{2, 4, 8, 16, 32}
+	for i := range wantEff {
+		hint := s.recordTimeout("sess-a")
+		if i+1 < timeoutReduceContextThreshold {
+			if strings.Contains(hint, "reducing context") {
+				t.Errorf("timeout #%d hint = %q, should not suggest reducing context yet", i+1, hint)
+			}
+		} else {
+			if !strings.Contains(hint, "reducing context") {
+				t.Errorf("timeout #%d hint = %q, want reducing context hint", i+1, hint)
+			}
+		}
+		eff, mult = s.sessionTimeout("sess-a", 20*time.Second)
+		if eff != wantEff[i] || mult != wantMult[i] {
+			t.Errorf("after timeout #%d: got (%v, %d), want (%v, %d)", i+1, eff, mult, wantEff[i], wantMult[i])
+		}
+	}
+
+	// 3. 会话隔离：sess-b 不受 sess-a 连续超时影响
+	effB, multB := s.sessionTimeout("sess-b", 20*time.Second)
+	if effB != 20*time.Second || multB != 1 {
+		t.Errorf("sess-b = (%v, %d), want (20s, 1)", effB, multB)
+	}
+	if hintB := s.recordTimeout("sess-b"); strings.Contains(hintB, "reducing context") {
+		t.Errorf("sess-b first timeout hint = %q, must be isolated from sess-a", hintB)
+	}
+
+	// 4. 用户显式配置高于 300s 时不得缩水
+	if effBig, _ := s.sessionTimeout("sess-fresh", 420*time.Second); effBig != 420*time.Second {
+		t.Errorf("explicit base 420s shrunk to %v", effBig)
+	}
+	if effBigEsc, _ := s.sessionTimeout("sess-a", 420*time.Second); effBigEsc != 420*time.Second {
+		t.Errorf("explicit base 420s with escalation = %v, want 420s cap", effBigEsc)
+	}
+
+	// 5. 极端连续超时不发生整型溢出
+	for range 100 {
+		s.recordTimeout("sess-overflow")
+	}
+	effOv, multOv := s.sessionTimeout("sess-overflow", 20*time.Second)
+	if effOv != 300*time.Second || multOv <= 0 || multOv > timeoutMaxMult {
+		t.Errorf("overflow check = (%v, %d), want (300s, <=%d)", effOv, multOv, timeoutMaxMult)
+	}
+
+	// 6. resetTimeouts 只清理目标会话
+	s.resetTimeouts("sess-a")
+	if eff, mult := s.sessionTimeout("sess-a", 20*time.Second); eff != 20*time.Second || mult != 1 {
+		t.Errorf("after reset sess-a = (%v, %d), want (20s, 1)", eff, mult)
+	}
+	if _, multB := s.sessionTimeout("sess-b", 20*time.Second); multB != 2 {
+		t.Errorf("sess-b mult = %d after resetting sess-a, want 2", multB)
+	}
+
+	// 7. TTL 懒过期（> 30m）与 CleanupSessions 清理
+	s.recordTimeout("sess-stale")
+	now = now.Add(20 * time.Minute)
+	s.recordTimeout("sess-active") // 更新时间在 20m，后续 +15m 后仅过 15m（未过期）
+	now = now.Add(15 * time.Minute)
+
+	// sess-stale 已过 35m > 30m：sessionTimeout 懒过期回落为 1×
+	if effS, multS := s.sessionTimeout("sess-stale", 20*time.Second); effS != 20*time.Second || multS != 1 {
+		t.Errorf("stale sessionTimeout = (%v, %d), want (20s, 1)", effS, multS)
+	}
+	// sess-b 已过 35m：CleanupSessions 应清理它，同时保留 sess-active
+	s.CleanupSessions()
+	s.tmu.Lock()
+	_, hasB := s.sessionTimeouts["sess-b"]
+	_, hasActive := s.sessionTimeouts["sess-active"]
+	s.tmu.Unlock()
+	if hasB {
+		t.Error("CleanupSessions should purge expired sess-b")
+	}
+	if !hasActive {
+		t.Error("CleanupSessions must retain non-expired sess-active")
+	}
+}
+
+// ---------- Issue #2：Usage 结构化日志观测 ----------
+
+func TestSessionPrefix(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"short", "short"},
+		{"12345678", "12345678"},
+		{"12345678-90ab-cdef", "12345678"},
+		{"你好世界测试日志多出来的字", "你好世界测试日志"},
+	}
+	for _, tc := range cases {
+		if got := sessionPrefix(tc.in); got != tc.want {
+			t.Errorf("sessionPrefix(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestUsageLog_EmittedOnCleanCompletion(t *testing.T) {
+	f := newFakeCC(t)
+	f.mu.Lock()
+	f.script = []string{
+		`{"type":"start"}`,
+		`{"type":"text-delta","text":"Hello!"}`,
+		`{"type":"cache-write-tokens","cacheWriteTokens":15}`,
+		`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":100,"outputTokens":42,"cachedInputTokens":10}}`,
+	}
+	f.mu.Unlock()
+	proxy := newProxy(t, f, nil)
+
+	checkUsage := func(t *testing.T, logs *logCaptureHandler, wantSess string) {
+		t.Helper()
+		recs := logs.findByMsg("usage")
+		if len(recs) != 1 {
+			t.Fatalf("usage log count = %d, want 1", len(recs))
+		}
+		if recs[0].Level != slog.LevelInfo {
+			t.Errorf("usage log level = %v, want INFO", recs[0].Level)
+		}
+		a := recs[0].Attrs
+		if a["model"] != "claude-sonnet-4-6" {
+			t.Errorf("model = %v, want claude-sonnet-4-6", a["model"])
+		}
+		if a["session"] != wantSess {
+			t.Errorf("session = %v, want %q", a["session"], wantSess)
+		}
+		if a["in"] != int64(90) || a["cr"] != int64(10) || a["cc"] != int64(15) || a["out"] != int64(42) {
+			t.Errorf("tokens = (in=%v, cr=%v, cc=%v, out=%v), want (90, 10, 15, 42)",
+				a["in"], a["cr"], a["cc"], a["out"])
+		}
+		if d, ok := a["duration"].(time.Duration); !ok || d < 0 {
+			t.Errorf("duration = %T(%v), want non-negative time.Duration", a["duration"], a["duration"])
+		}
+	}
+
+	t.Run("streaming clean completion logs usage", func(t *testing.T) {
+		logs := captureSlog(t)
+		resp := postMessages(t, proxy, anthropicReq, map[string]string{
+			"x-api-key":    "user_test123",
+			"X-Session-Id": "sess-stream-abcdef",
+		})
+		_ = readAll(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		checkUsage(t, logs, "sess-str")
+	})
+
+	t.Run("non-streaming clean completion logs usage", func(t *testing.T) {
+		logs := captureSlog(t)
+		req := strings.Replace(anthropicReq, `"stream": true`, `"stream": false`, 1)
+		resp := postMessages(t, proxy, req, map[string]string{
+			"x-api-key":    "user_test123",
+			"X-Session-Id": "sess-buf-abcdef",
+		})
+		_ = readAll(t, resp)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		checkUsage(t, logs, "sess-buf")
+	})
+}
+
+func TestUsageLog_NotEmittedOnErrorsOrCancel(t *testing.T) {
+	t.Run("upstream stream error", func(t *testing.T) {
+		logs := captureSlog(t)
+		f := newFakeCC(t)
+		f.mu.Lock()
+		f.script = []string{`{"type":"start"}`, `{"type":"error","error":"boom"}`}
+		f.mu.Unlock()
+		proxy := newProxy(t, f, nil)
+
+		resp := postMessages(t, proxy, anthropicReq, map[string]string{"x-api-key": "user_test123"})
+		_ = readAll(t, resp)
+		if n := len(logs.findByMsg("usage")); n != 0 {
+			t.Errorf("usage logs on upstream error = %d, want 0", n)
+		}
+	})
+
+	t.Run("zero output tokens", func(t *testing.T) {
+		logs := captureSlog(t)
+		f := newFakeCC(t)
+		f.mu.Lock()
+		f.script = []string{
+			`{"type":"start"}`,
+			`{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":50,"outputTokens":0}}`,
+		}
+		f.mu.Unlock()
+		proxy := newProxy(t, f, nil)
+
+		resp := postMessages(t, proxy, anthropicReq, map[string]string{"x-api-key": "user_test123"})
+		_ = readAll(t, resp)
+		if n := len(logs.findByMsg("usage")); n != 0 {
+			t.Errorf("usage logs on zero output = %d, want 0", n)
+		}
+	})
+
+	t.Run("idle timeout", func(t *testing.T) {
+		logs := captureSlog(t)
+		f := newFakeCC(t)
+		proxy := stallingProxy(t, f, []string{
+			`{"type":"start"}`,
+			`{"type":"text-delta","text":"half"}`,
+		}, func(c *config.Config) {
+			c.IdleFirstByte, c.IdleStream, c.IdleBuffer = 50*time.Millisecond, 80*time.Millisecond, 80*time.Millisecond
+		})
+
+		resp := postMessages(t, proxy, anthropicReq, map[string]string{"x-api-key": "user_test123"})
+		_ = readAll(t, resp)
+		if n := len(logs.findByMsg("usage")); n != 0 {
+			t.Errorf("usage logs on stream timeout = %d, want 0", n)
+		}
+
+		nonStream := strings.Replace(anthropicReq, `"stream": true`, `"stream": false`, 1)
+		resp2 := postMessages(t, proxy, nonStream, map[string]string{"x-api-key": "user_test123"})
+		_ = readAll(t, resp2)
+		if n := len(logs.findByMsg("usage")); n != 0 {
+			t.Errorf("usage logs on buffer timeout = %d, want 0", n)
+		}
+	})
+
+	t.Run("client canceled mid-stream", func(t *testing.T) {
+		logs := captureSlog(t)
+		f := newFakeCC(t)
+		sentFirst := make(chan struct{})
+		releaseUpstream := make(chan struct{})
+		proxy := newChatProxy(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/v1/generate" {
+				f.serve(w, r)
+				return
+			}
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write([]byte("{\"type\":\"start\"}\n{\"type\":\"text-delta\",\"text\":\"hi\"}\n"))
+			if fl != nil {
+				fl.Flush()
+			}
+			select {
+			case <-sentFirst:
+			default:
+				close(sentFirst)
+			}
+			select {
+			case <-r.Context().Done():
+			case <-releaseUpstream:
+			case <-time.After(5 * time.Second):
+			}
+		}), nil)
+		defer close(releaseUpstream)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/messages", strings.NewReader(anthropicReq))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("x-api-key", "user_test123")
+		resp, err := proxy.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-sentFirst
+		buf := make([]byte, 64)
+		_, _ = resp.Body.Read(buf)
+		cancel()
+		_ = resp.Body.Close()
+
+		// 等服务端记录完 client disconnected mid-stream
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(logs.findByMsg("client disconnected mid-stream")) > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if n := len(logs.findByMsg("usage")); n != 0 {
+			t.Errorf("usage logs on client cancel = %d, want 0", n)
+		}
+	})
 }
